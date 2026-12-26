@@ -603,8 +603,9 @@ fn state_tag(public_key: &LeanXmssPublicKey, key_seed: &SecretKey, body: &[u8]) 
     tag
 }
 
-/// A signing key that keeps the path of its next leaf by traversal: a few KB, where [`LeanXmssExpandedSecretKey`]
-/// keeps its tree from level 10 up (160 MiB for the specification's key). The same signatures.
+/// A signing key that keeps the path of its next leaf by traversal: about 65 KB for the specification's key (its top
+/// level, the window's paths and the traversal), where [`LeanXmssExpandedSecretKey`] keeps its tree from level 10 up
+/// (160 MiB). The same signatures.
 ///
 /// Leaf indices are signed in increasing order: a leaf at most [`WINDOW`] below the highest one signed signs at once,
 /// a leaf ahead moves the traversal on (about `(height - k) / 2 + 1` one-time keys hashed a leaf), and a leaf below
