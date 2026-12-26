@@ -798,6 +798,51 @@ impl LeanXmssTraversalKey {
         key
     }
 
+    /// The key from its seed, its public key and the bytes of [`LeanXmssExpandedSecretKey::cache_to_bytes`] (level 10 of
+    /// its tree), keeping level `top_level` of its tree and BDS's parameter `k` as [`Self::generate`] does: a level at or
+    /// above 10 is hashed from the cache's nodes, with no one-time key. `None` if `top_level` is below 10 or above the
+    /// key's height, and as for [`Self::from_top_bytes`]. `public_key` must be authentic, as there.
+    pub fn from_expanded_cache_bytes(
+        key_seed: &SecretKey,
+        public_key: &LeanXmssPublicKey,
+        bytes: &[u8],
+        k: usize,
+        top_level: usize,
+    ) -> Option<Self> {
+        let (first, rest) = bytes.split_first_chunk::<4>()?;
+        let (last, nodes) = rest.split_first_chunk::<4>()?;
+        let leaves = LeafIndex::from_le_bytes(*first)..=LeafIndex::from_le_bytes(*last);
+        let height = (u64::from(*leaves.end()) - u64::from(*leaves.start()) + 1).checked_ilog2()? as usize;
+        key_leaves(height).filter(|key| *key == leaves && (CACHED_LEVEL..=height).contains(&top_level))?;
+        let (nodes, []) = nodes.as_chunks::<N>() else {
+            return None;
+        };
+        if nodes.len() != 1 << (height - CACHED_LEVEL) {
+            return None;
+        }
+        let (pp, mut sk_prf) = key_values(key_seed, &leaves);
+        let key_nodes = KeyNodes {
+            pp: &pp,
+            seed: key_seed,
+            first: *leaves.start(),
+        };
+        let mut level = nodes.to_vec();
+        for below in CACHED_LEVEL..top_level {
+            level = hash_up_once(&key_nodes, below, 0, &level);
+        }
+        let top = Top {
+            level: top_level,
+            nodes: level,
+        };
+        let key = (pp == public_key.public_param)
+            .then(|| Self::with_top(key_seed, &pp, &sk_prf, leaves, height, k, top))
+            .flatten()
+            .filter(|key| key.public_key == *public_key);
+        wipe(&mut sk_prf);
+        crate::pool::scrub();
+        key
+    }
+
     /// The traversal's state, to keep across a restart and give to [`Self::load_state`]: public nodes (the BDS state,
     /// about 2 KB for the specification's key with `k` 2, and the window's paths, up to 10 KB), and a tag keyed by the
     /// seed. `None` until the key has a traversal.
@@ -1209,6 +1254,37 @@ mod tests {
         ]);
         same_signatures(10, 2, 4, &leaves);
         same_signatures(10, 4, 8, &leaves);
+    }
+
+    #[test]
+    fn keys_from_expanded_caches() {
+        let seed = [13; SECRET_KEY_LEN];
+        let message = [4; MESSAGE_LEN];
+        for height in [10, 12] {
+            let expanded = LeanXmssExpandedSecretKey::pruned(&seed, height as u32).unwrap();
+            let (public_key, cache) = (expanded.public_key(), expanded.cache_to_bytes());
+            let from_cache = |public_key: &LeanXmssPublicKey, cache: &[u8], top_level| {
+                LeanXmssTraversalKey::from_expanded_cache_bytes(&seed, public_key, cache, 2, top_level)
+            };
+            for top_level in CACHED_LEVEL..=height {
+                let key = from_cache(&public_key, &cache, top_level).unwrap();
+                let generated = LeanXmssTraversalKey::generate(&seed, height, 2, top_level, 2).unwrap();
+                assert_eq!(
+                    key.top_to_bytes(),
+                    generated.top_to_bytes(),
+                    "height {height}, top {top_level}"
+                );
+                assert_eq!(key.sign(&message, 77), expanded.sign(&message, 77));
+            }
+            // A level below the cache's, another public key, a node changed or the cache cut short: refused.
+            assert!(from_cache(&public_key, &cache, CACHED_LEVEL - 1).is_none());
+            let stranger = LeanXmssExpandedSecretKey::pruned(&[14; SECRET_KEY_LEN], height as u32).unwrap();
+            assert!(from_cache(&stranger.public_key(), &cache, height).is_none());
+            let mut bad = cache.clone();
+            bad[9] ^= 1;
+            assert!(from_cache(&public_key, &bad, height).is_none());
+            assert!(from_cache(&public_key, &cache[..cache.len() - 1], height).is_none());
+        }
     }
 
     #[test]
