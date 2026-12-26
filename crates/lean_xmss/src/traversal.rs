@@ -633,6 +633,40 @@ impl LeanXmssTraversalKey {
         key
     }
 
+    /// A key over every leaf index whose top level `top_level` is made up but for node 0, which is hashed from its
+    /// leaves: its signatures at the first `2^top_level` leaves verify under its own public key, which is not the seed's.
+    /// A key of the specification's height for tests and benchmarks, that hashes `2^top_level` one-time keys rather than
+    /// `2^32`. `None` if the parameters are out of range.
+    #[cfg(any(test, feature = "stand-in-keys"))]
+    pub fn stand_in(key_seed: &SecretKey, k: usize, top_level: usize, threads: usize) -> Option<Self> {
+        let leaves = key_leaves(LOG_LIFETIME)?;
+        if top_level > LOG_LIFETIME {
+            return None;
+        }
+        let (pp, mut sk_prf) = key_values(key_seed, &leaves);
+        let nodes = KeyNodes {
+            pp: &pp,
+            seed: key_seed,
+            first: 0,
+        };
+        let mut level: Vec<Digest> = (0..1u64 << (LOG_LIFETIME - top_level))
+            .map(|j| {
+                let mut node = [0xa5; N];
+                node[..8].copy_from_slice(&j.to_le_bytes());
+                node
+            })
+            .collect();
+        level[0] = subtree_node(&nodes, top_level, 0, threads);
+        let top = Top {
+            level: top_level,
+            nodes: level,
+        };
+        let key = Self::with_top(key_seed, &pp, &sk_prf, leaves, LOG_LIFETIME, k, top);
+        wipe(&mut sk_prf);
+        crate::pool::scrub();
+        key
+    }
+
     /// The key from its top level, with no traversal yet.
     fn with_top(
         key_seed: &SecretKey,
@@ -1417,6 +1451,22 @@ mod tests {
                 std::hint::black_box(key);
             }
         }
+    }
+
+    #[test]
+    fn a_stand_in_key_signs_under_its_public_key() {
+        let key = LeanXmssTraversalKey::stand_in(&[17; SECRET_KEY_LEN], 2, 16, threads()).unwrap();
+        assert_eq!(key.leaf_indices(), 0..=LeafIndex::MAX);
+        let message = [4; MESSAGE_LEN];
+        for leaf in [1, 2, 3, 200, (1 << 16) - 1] {
+            assert!(
+                verify(&key.public_key(), &message, &key.sign(&message, leaf)),
+                "leaf {leaf}"
+            );
+        }
+        let restarted =
+            LeanXmssTraversalKey::from_top_bytes(&[17; SECRET_KEY_LEN], &key.public_key(), &key.top_to_bytes());
+        assert!(restarted.unwrap().load_state(&key.state_to_bytes().unwrap()));
     }
 
     #[test]
