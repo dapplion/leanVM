@@ -1254,6 +1254,16 @@ mod tests {
         ]);
         same_signatures(10, 2, 4, &leaves);
         same_signatures(10, 4, 8, &leaves);
+        // A long move on over several threads: 150 leaves, under the jump of 192 leaves for top level 8 and k 4.
+        let seed = [11; SECRET_KEY_LEN];
+        let key = LeanXmssTraversalKey::generate(&seed, 10, 4, 8, 4).unwrap();
+        let expanded = LeanXmssExpandedSecretKey::pruned(&seed, 10).unwrap();
+        let message = [0xfa; MESSAGE_LEN];
+        for leaf in [first, first + 150] {
+            key.prepare_on(leaf, 4);
+            assert_eq!(key.sign(&message, leaf), expanded.sign(&message, leaf), "leaf {leaf}");
+        }
+        assert_eq!(key.traversal_counts().1, 0);
     }
 
     #[test]
