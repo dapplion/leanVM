@@ -14,10 +14,13 @@ use crate::scheme::BatchKey;
 use crate::*;
 
 /// The paths a key keeps of the leaves it signed last: a leaf that many below the highest one signed or prepared
-/// still signs without rebuilding the traversal, and a rebuild keeps the leaves below its own. A signer that reserves
-/// leaves ahead of the ones it uses can start again past all of them and still sign its last messages again: one that
-/// writes 32 at a time and writes again below 16 is at most 48 ahead.
-pub const WINDOW: usize = 64;
+/// still signs without rebuilding the traversal, and a rebuild keeps the leaves below its own, up to the jump. A signer
+/// that reserves leaves ahead of the ones it uses starts again past all of them, and further at each start before it
+/// signs again: one that writes 32 at a time, writes again below 16 and writes once at each start is 48 ahead after one
+/// start and `48 + 32 * (n - 1)` after `n`, so it signs its last messages again after up to 31 starts. Neighbouring
+/// paths share most of their nodes, and the window keeps each once: about `2 * WINDOW + height` nodes, 42 KB for the
+/// specification's key.
+pub const WINDOW: usize = 1024;
 
 /// The rounds whose one-time keys [`Bds::round`] hashes at once.
 const LOOKAHEAD: usize = 4;
@@ -502,12 +505,93 @@ fn leaves_of(nodes: &impl Nodes, indices: &[u64], threads: usize) -> Vec<Digest>
         .collect()
 }
 
+/// The paths of the leaves `first..first + len` of a block, each node once: at level `l`, for each node `x` from
+/// `first >> l` to `(first + len - 1) >> l`, its sibling `x ^ 1`, which is the path's node at level `l` of every leaf
+/// under `x`.
+struct Window {
+    first: u64,
+    len: u64,
+    levels: Vec<VecDeque<Digest>>,
+}
+
+impl Window {
+    fn new(height: usize, first: u64) -> Self {
+        Self {
+            first,
+            len: 0,
+            levels: (0..height)
+                .map(|level| VecDeque::with_capacity((WINDOW >> level) + 2))
+                .collect(),
+        }
+    }
+
+    fn end(&self) -> u64 {
+        self.first + self.len
+    }
+
+    fn contains(&self, leaf: u64) -> bool {
+        (self.first..self.end()).contains(&leaf)
+    }
+
+    /// The nodes at `level` of the paths of the leaves `first..first + len`.
+    fn count(first: u64, len: u64, level: usize) -> usize {
+        if len == 0 {
+            0
+        } else {
+            (((first + len - 1) >> level) - (first >> level) + 1) as usize
+        }
+    }
+
+    /// Takes `path`, the path of the leaf after the window.
+    fn push(&mut self, path: &[Digest]) {
+        let leaf = self.end();
+        for (level, (nodes, node)) in self.levels.iter_mut().zip(path).enumerate() {
+            if self.len == 0 || leaf >> level != (leaf - 1) >> level {
+                nodes.push_back(*node);
+            }
+        }
+        self.len += 1;
+    }
+
+    /// Lets go of the path of the window's first leaf.
+    fn pop(&mut self) {
+        let leaf = self.first;
+        for (level, nodes) in self.levels.iter_mut().enumerate() {
+            if self.len == 1 || leaf >> level != (leaf + 1) >> level {
+                nodes.pop_front();
+            }
+        }
+        self.first += 1;
+        self.len -= 1;
+    }
+
+    /// The path of `leaf`, which the window holds.
+    fn path(&self, leaf: u64) -> Vec<Digest> {
+        let first = self.first;
+        self.levels
+            .iter()
+            .enumerate()
+            .map(|(level, nodes)| nodes[((leaf >> level) - (first >> level)) as usize])
+            .collect()
+    }
+
+    fn clear(&mut self, first: u64) {
+        self.levels.iter_mut().for_each(VecDeque::clear);
+        self.first = first;
+        self.len = 0;
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.levels.capacity() * size_of::<VecDeque<Digest>>()
+            + self.levels.iter().map(|nodes| nodes.capacity() * N).sum::<usize>()
+    }
+}
+
 /// The traversal and the window of the last paths.
 pub(crate) struct Traversal {
+    /// At the leaf after the window.
     pub(crate) bds: Bds,
-    /// The paths in the block of leaves `first..first + window.len()`; `bds` is at the leaf after them.
-    first: u64,
-    window: VecDeque<Vec<Digest>>,
+    window: Window,
     /// Leaves hashed, and rebuilds, since the key was made: for the benches.
     pub(crate) leaves_hashed: u64,
     pub(crate) rebuilds: u64,
@@ -516,19 +600,20 @@ pub(crate) struct Traversal {
 impl Traversal {
     fn new(bds: Bds) -> Self {
         Self {
-            first: bds.next,
+            window: Window::new(bds.height, bds.next),
             bds,
-            window: VecDeque::with_capacity(WINDOW),
             leaves_hashed: 0,
             rebuilds: 0,
         }
     }
 
-    /// Bytes for [`Self::from_bytes`]: the window's paths, then the BDS state. Public nodes only.
+    /// Bytes for [`Self::from_bytes`]: the window's leaf count and first leaf, its nodes level by level, then the BDS
+    /// state. Public nodes only.
     fn to_bytes(&self) -> Vec<u8> {
-        let mut out = vec![self.window.len() as u8];
-        for path in &self.window {
-            out.extend(path.as_flattened());
+        let mut out = (self.window.len as u32).to_le_bytes().to_vec();
+        out.extend(self.window.first.to_le_bytes());
+        for nodes in &self.window.levels {
+            nodes.iter().for_each(|node| out.extend(node));
         }
         out.extend(self.bds.to_bytes());
         out
@@ -536,51 +621,51 @@ impl Traversal {
 
     /// The traversal of [`Self::to_bytes`], if the bytes are one of a block of height `height` with `k`.
     fn from_bytes(bytes: &[u8], height: usize, k: usize) -> Option<Self> {
-        let (&count, rest) = bytes.split_first()?;
-        let count = usize::from(count);
-        let (paths, rest) = rest.split_at_checked(count.checked_mul(height * N)?)?;
-        let bds = Bds::from_bytes(rest, height, k)?;
-        let first = bds.next.checked_sub(count as u64).filter(|_| count <= WINDOW)?;
+        let (len, rest) = bytes.split_first_chunk::<4>()?;
+        let (first, mut rest) = rest.split_first_chunk::<8>()?;
+        let (len, first) = (u64::from(u32::from_le_bytes(*len)), u64::from_le_bytes(*first));
+        let end = first.checked_add(len).filter(|_| len <= WINDOW as u64)?;
+        let mut levels = Vec::with_capacity(height);
+        for level in 0..height {
+            let (nodes, tail) = rest.split_at_checked(Window::count(first, len, level) * N)?;
+            levels.push(nodes.as_chunks::<N>().0.to_vec());
+            rest = tail;
+        }
+        let bds = Bds::from_bytes(rest, height, k).filter(|bds| bds.next == end)?;
         let mut traversal = Self::new(bds);
-        traversal.first = first;
-        traversal.window.extend(
-            paths
-                .as_chunks::<N>()
-                .0
-                .chunks_exact(height.max(1))
-                .map(<[Digest]>::to_vec),
-        );
+        traversal.window.first = first;
+        traversal.window.len = len;
+        for (nodes, read) in traversal.window.levels.iter_mut().zip(levels) {
+            nodes.extend(read);
+        }
         Some(traversal)
     }
 
     /// The path in the block of leaf `leaf`: from the window, by moving the traversal on, or after rebuilding it at
     /// [`rebuild_leaf`] when `leaf` is below the window or more than `jump` leaves ahead.
     fn path(&mut self, nodes: &impl Nodes, top: &Top, leaf: u64, jump: u64, threads: usize) -> Vec<Digest> {
-        let end = self.first + self.window.len() as u64;
-        if (self.first..end).contains(&leaf) {
-            return self.window[(leaf - self.first) as usize].clone();
+        if self.window.contains(leaf) {
+            return self.window.path(leaf);
         }
-        if leaf < self.first || leaf - end > jump {
+        if leaf < self.window.first || leaf - self.window.end() > jump {
             let (height, k, at) = (self.bds.height, self.bds.k, rebuild_leaf(leaf, jump));
             self.bds = Bds::restore(nodes, height, k, top, at, threads);
-            self.first = at;
-            self.window.clear();
+            self.window.clear(at);
             self.rebuilds += 1;
         }
         while self.bds.next <= leaf {
-            if self.window.len() == WINDOW {
-                self.window.pop_front();
-                self.first += 1;
+            if self.window.len == WINDOW as u64 {
+                self.window.pop();
             }
-            self.window.push_back(self.bds.auth.clone());
+            self.window.push(&self.bds.auth);
             let rounds = (leaf + 1 - self.bds.next).min(MOVE_AHEAD) as usize;
             self.leaves_hashed += self.bds.round(nodes, threads, rounds) as u64;
         }
-        self.window[(leaf - self.first) as usize].clone()
+        self.window.path(leaf)
     }
 
     fn heap_bytes(&self) -> usize {
-        self.bds.heap_bytes() + self.window.capacity() * (size_of::<Vec<Digest>>() + self.bds.height * N)
+        self.bds.heap_bytes() + self.window.heap_bytes()
     }
 }
 
@@ -594,7 +679,7 @@ fn rebuild_leaf(leaf: u64, jump: u64) -> u64 {
 const TAG_LEN: usize = 32;
 
 /// The start of the state tag's input, apart from every input of the scheme.
-const STATE_TAG: &[u8] = b"leanXMSS traversal state v1";
+const STATE_TAG: &[u8] = b"leanXMSS traversal state v2";
 
 /// The tag of a traversal state's bytes `body` for the key of `key_seed` and `public_key`.
 fn state_tag(public_key: &LeanXmssPublicKey, key_seed: &SecretKey, body: &[u8]) -> [u8; TAG_LEN] {
@@ -603,7 +688,7 @@ fn state_tag(public_key: &LeanXmssPublicKey, key_seed: &SecretKey, body: &[u8]) 
     tag
 }
 
-/// A signing key that keeps the path of its next leaf by traversal: about 65 KB for the specification's key (its top
+/// A signing key that keeps the path of its next leaf by traversal: about 66 KB for the specification's key (its top
 /// level, the window's paths and the traversal), where [`LeanXmssExpandedSecretKey`] keeps its tree from level 10 up
 /// (160 MiB). The same signatures.
 ///
@@ -853,7 +938,7 @@ impl LeanXmssTraversalKey {
     }
 
     /// The traversal's state, to keep across a restart and give to [`Self::load_state`]: public nodes (the BDS state,
-    /// about 2 KB for the specification's key with `k` 2, and the window's paths, up to 40 KB), and a tag keyed by the
+    /// about 2 KB for the specification's key with `k` 2, and the window, up to 42 KB), and a tag keyed by the
     /// seed. `None` until the key has a traversal.
     pub fn state_to_bytes(&self) -> Option<Vec<u8>> {
         let mut out = self.traversal().as_ref()?.to_bytes();
@@ -899,7 +984,7 @@ impl LeanXmssTraversalKey {
             let local = u64::from(leaf_index - self.leaves.start());
             let mut traversal = self.traversal();
             match traversal.as_mut() {
-                Some(traversal) if local < traversal.first => {}
+                Some(traversal) if local < traversal.window.first => {}
                 Some(traversal) => {
                     traversal.path(&nodes, &self.top, local, self.jump, threads);
                 }
@@ -1296,39 +1381,61 @@ mod tests {
     }
 
     #[test]
-    fn a_restart_further_on_signs_the_last_messages_again_without_a_rebuild() {
+    fn restarts_further_on_sign_the_last_messages_again_without_a_rebuild() {
+        // Top level 11 and k 4: a jump of 1,228 leaves, more than the window.
         let seed = [17; SECRET_KEY_LEN];
-        let key = LeanXmssTraversalKey::generate(&seed, 10, 4, 8, 4).unwrap();
-        let expanded = LeanXmssExpandedSecretKey::pruned(&seed, 10).unwrap();
+        let key = LeanXmssTraversalKey::generate(&seed, 12, 4, 11, 4).unwrap();
+        let expanded = LeanXmssExpandedSecretKey::pruned(&seed, 12).unwrap();
         let message = |leaf: LeafIndex| [leaf as u8; MESSAGE_LEN];
         for leaf in 10..20 {
             key.prepare(leaf);
             key.sign(&message(leaf), leaf);
         }
-        // Restarts 48 leaves past the last leaf signed, from the state and without one: the window holds the leaves
-        // from 63 below the restart's.
-        for state in [key.state_to_bytes(), None] {
+        let restart = |state: Option<&Vec<u8>>| {
             let restarted =
                 LeanXmssTraversalKey::from_top_bytes(&seed, &expanded.public_key(), &key.top_to_bytes()).unwrap();
-            if let Some(state) = &state {
+            if let Some(state) = state {
                 assert!(restarted.load_state(state));
             }
-            restarted.prepare(19 + 48);
-            for leaf in [19, 10, 19 + 48 - 63] {
+            restarted
+        };
+        let signs = |key: &LeanXmssTraversalKey, leaf: LeafIndex| {
+            assert_eq!(
+                key.sign(&message(leaf), leaf),
+                expanded.sign(&message(leaf), leaf),
+                "leaf {leaf}"
+            );
+        };
+        // A signer that writes 32 leaves at each start and signs nothing between starts prepares its `n`-th start
+        // `48 + 32 * (n - 1)` leaves past the last leaf signed. Each start from the state of the one before, and
+        // without a state.
+        for starts in [1, 2, 31] {
+            for with_state in [true, false] {
+                let mut state = key.state_to_bytes();
+                let mut restarted = restart(None);
+                for n in 1..=starts {
+                    restarted = restart(state.as_ref().filter(|_| with_state));
+                    restarted.prepare(19 + 48 + 32 * (n - 1));
+                    state = restarted.state_to_bytes();
+                }
+                let at = 19 + 48 + 32 * (starts - 1);
+                for leaf in [19, 10, at - at.min(WINDOW as LeafIndex - 1)] {
+                    signs(&restarted, leaf);
+                }
                 assert_eq!(
-                    restarted.sign(&message(leaf), leaf),
-                    expanded.sign(&message(leaf), leaf),
-                    "leaf {leaf}"
+                    restarted.traversal_counts().1,
+                    0,
+                    "{starts} starts, with a state: {with_state}"
                 );
+                if starts == 31 {
+                    // A prepare below the window leaves the traversal where it is; a leaf below it rebuilds.
+                    restarted.prepare(0);
+                    signs(&restarted, at + 1);
+                    assert_eq!(restarted.traversal_counts().1, 0);
+                    signs(&restarted, 3);
+                    assert_eq!(restarted.traversal_counts().1, 1);
+                }
             }
-            assert_eq!(restarted.traversal_counts().1, 0, "with a state: {}", state.is_some());
-            // A prepare below the window leaves the traversal where it is.
-            restarted.prepare(0);
-            assert_eq!(restarted.sign(&message(68), 68), expanded.sign(&message(68), 68));
-            assert_eq!(restarted.traversal_counts().1, 0);
-            // A leaf below the window rebuilds.
-            assert_eq!(restarted.sign(&message(3), 3), expanded.sign(&message(3), 3));
-            assert_eq!(restarted.traversal_counts().1, 1);
         }
     }
 
@@ -1406,8 +1513,8 @@ mod tests {
         let expanded = LeanXmssExpandedSecretKey::pruned(&seed, key.leaf_indices().end().count_ones()).unwrap();
         let message = [3; MESSAGE_LEN];
         key.sign(&message, 0);
-        // A node of the next paths changed in memory, as a state from a bad disk would after its tag was checked.
-        key.traversal().as_mut().unwrap().bds.auth[5][0] ^= 1;
+        // A node of the next path changed in memory, as a state from a bad disk would after its tag was checked.
+        key.traversal().as_mut().unwrap().bds.auth[0][0] ^= 1;
         assert_eq!(key.sign(&message, 1), expanded.sign(&message, 1));
         assert_eq!(key.traversal_counts().1, 1);
     }
@@ -1557,6 +1664,10 @@ mod tests {
                         worst = worst.max(one.elapsed().as_secs_f64());
                     }
                     let elapsed = started.elapsed().as_secs_f64();
+                    let window = (0..32)
+                        .map(|level| Window::count(at, WINDOW as u64, level))
+                        .sum::<usize>()
+                        * N;
                     println!(
                         "height 32, k {k}: round {:.3} ms mean, {:.3} ms max, {:.2} one-time keys a leaf; state {} B in \
                          memory, window {} B in memory; as bytes {} B with a full window, {} B with none",
@@ -1564,9 +1675,9 @@ mod tests {
                         worst * 1e3,
                         hashed as f64 / rounds as f64,
                         bds.heap_bytes(),
-                        WINDOW * (size_of::<Vec<Digest>>() + 32 * N),
-                        1 + WINDOW * 32 * N + bds.to_bytes().len() + TAG_LEN,
-                        1 + bds.to_bytes().len() + TAG_LEN
+                        window,
+                        12 + window + bds.to_bytes().len() + TAG_LEN,
+                        12 + bds.to_bytes().len() + TAG_LEN
                     );
                 }
                 let started = Instant::now();
