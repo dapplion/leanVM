@@ -1,6 +1,6 @@
 //! A key that keeps only what its next signatures need: the path of the next leaf, updated by Merkle tree traversal
 //! (the BDS algorithm, as RFC 8391's fast XMSS keeps it, with its parameter `k`), the paths of the last
-//! [`WINDOW`] leaves for messages signed a little out of order, and one level of its tree near the top, from which a
+//! [`WINDOW`] leaves for messages signed out of order or again, and one level of its tree near the top, from which a
 //! jump rebuilds the traversal. The same signatures as [`LeanXmssExpandedSecretKey`] over the same leaves.
 //!
 //! The key's leaves are those of the specification's `keygen S b`, `0..2^b` (`b` is `height` here, 32 for the full
@@ -14,8 +14,10 @@ use crate::scheme::BatchKey;
 use crate::*;
 
 /// The paths a key keeps of the leaves it signed last: a leaf that many below the highest one signed or prepared
-/// still signs without rebuilding the traversal.
-pub const WINDOW: usize = 16;
+/// still signs without rebuilding the traversal, and a rebuild keeps the leaves below its own. A signer that reserves
+/// leaves ahead of the ones it uses can start again past all of them and still sign its last messages again: one that
+/// writes 32 at a time and writes again below 16 is at most 48 ahead.
+pub const WINDOW: usize = 64;
 
 /// The rounds whose one-time keys [`Bds::round`] hashes at once.
 const LOOKAHEAD: usize = 4;
@@ -552,16 +554,16 @@ impl Traversal {
     }
 
     /// The path in the block of leaf `leaf`: from the window, by moving the traversal on, or after rebuilding it at
-    /// `leaf` when it is below the window or more than `jump` leaves ahead.
+    /// [`rebuild_leaf`] when `leaf` is below the window or more than `jump` leaves ahead.
     fn path(&mut self, nodes: &impl Nodes, top: &Top, leaf: u64, jump: u64, threads: usize) -> Vec<Digest> {
         let end = self.first + self.window.len() as u64;
         if (self.first..end).contains(&leaf) {
             return self.window[(leaf - self.first) as usize].clone();
         }
         if leaf < self.first || leaf - end > jump {
-            let (height, k) = (self.bds.height, self.bds.k);
-            self.bds = Bds::restore(nodes, height, k, top, leaf, threads);
-            self.first = leaf;
+            let (height, k, at) = (self.bds.height, self.bds.k, rebuild_leaf(leaf, jump));
+            self.bds = Bds::restore(nodes, height, k, top, at, threads);
+            self.first = at;
             self.window.clear();
             self.rebuilds += 1;
         }
@@ -580,6 +582,12 @@ impl Traversal {
     fn heap_bytes(&self) -> usize {
         self.bds.heap_bytes() + self.window.capacity() * (size_of::<Vec<Digest>>() + self.bds.height * N)
     }
+}
+
+/// Where a traversal for a signature at `leaf` is rebuilt: [`WINDOW`] leaves below it, or `jump` if fewer, so that
+/// moving on to `leaf` fills the window with the leaves below it.
+fn rebuild_leaf(leaf: u64, jump: u64) -> u64 {
+    leaf.saturating_sub((WINDOW as u64 - 1).min(jump))
 }
 
 /// The byte count of a state's authentication tag.
@@ -844,7 +852,7 @@ impl LeanXmssTraversalKey {
     }
 
     /// The traversal's state, to keep across a restart and give to [`Self::load_state`]: public nodes (the BDS state,
-    /// about 2 KB for the specification's key with `k` 2, and the window's paths, up to 10 KB), and a tag keyed by the
+    /// about 2 KB for the specification's key with `k` 2, and the window's paths, up to 40 KB), and a tag keyed by the
     /// seed. `None` until the key has a traversal.
     pub fn state_to_bytes(&self) -> Option<Vec<u8>> {
         let mut out = self.traversal().as_ref()?.to_bytes();
@@ -872,7 +880,8 @@ impl LeanXmssTraversalKey {
     }
 
     /// Moves the traversal on so that a signature at `leaf_index` takes its path from the window, as a signer does
-    /// between messages, or makes it there. Signatures do not depend on it.
+    /// between messages, or makes it there. A leaf below the window leaves the traversal where it is: only a signature
+    /// there rebuilds it. Signatures do not depend on it.
     pub fn prepare(&self, leaf_index: LeafIndex) {
         self.prepare_on(leaf_index, 1);
     }
@@ -887,7 +896,19 @@ impl LeanXmssTraversalKey {
                 first: *self.leaves.start(),
             };
             let local = u64::from(leaf_index - self.leaves.start());
-            self.low_path(&nodes, local, threads);
+            let mut traversal = self.traversal();
+            match traversal.as_mut() {
+                Some(traversal) if local < traversal.first => {}
+                Some(traversal) => {
+                    traversal.path(&nodes, &self.top, local, self.jump, threads);
+                }
+                None => {
+                    traversal
+                        .insert(self.made_at(&nodes, local, threads))
+                        .path(&nodes, &self.top, local, self.jump, threads);
+                }
+            }
+            drop(traversal);
             crate::pool::scrub();
         }
     }
@@ -945,8 +966,7 @@ impl LeanXmssTraversalKey {
         };
         if !verify(&self.public_key, message, &signature) {
             let mut traversal = self.traversal();
-            let bds = Bds::restore(&nodes, self.height, self.k, &self.top, local, threads);
-            traversal.insert(Traversal::new(bds)).rebuilds += 1;
+            traversal.insert(self.made_at(&nodes, local, threads)).rebuilds += 1;
             drop(traversal);
             signature.path = self.path(&nodes, local, threads);
             assert!(verify(&self.public_key, message, &signature), "a rebuilt path verifies");
@@ -962,12 +982,17 @@ impl LeanXmssTraversalKey {
         path
     }
 
-    /// The path below the top of the tree of leaf `local`, the traversal made there first if the key has none.
+    /// The path below the top of the tree of leaf `local`, the traversal made for it first if the key has none.
     fn low_path(&self, nodes: &KeyNodes<'_>, local: u64, threads: usize) -> Vec<Digest> {
         let mut traversal = self.traversal();
-        let traversal = traversal
-            .get_or_insert_with(|| Traversal::new(Bds::restore(nodes, self.height, self.k, &self.top, local, threads)));
+        let traversal = traversal.get_or_insert_with(|| self.made_at(nodes, local, threads));
         traversal.path(nodes, &self.top, local, self.jump, threads)
+    }
+
+    /// A traversal made from the top level for a signature at leaf `local`, at [`rebuild_leaf`].
+    fn made_at(&self, nodes: &KeyNodes<'_>, local: u64, threads: usize) -> Traversal {
+        let at = rebuild_leaf(local, self.jump);
+        Traversal::new(Bds::restore(nodes, self.height, self.k, &self.top, at, threads))
     }
 
     fn traversal(&self) -> std::sync::MutexGuard<'_, Option<Traversal>> {
@@ -1016,7 +1041,7 @@ impl BatchKey for LeanXmssTraversalKey {
 
 /// [`sign_many_while`] for traversal keys: each job's signature is the one [`LeanXmssTraversalKey::sign`] makes,
 /// verified before `each` gets it. Jobs of one key may finish in any order: a key's later leaves move its traversal on,
-/// and its earlier ones take their paths from its window.
+/// and its earlier ones, up to [`WINDOW`] leaves below, take their paths from its window.
 ///
 /// # Panics
 ///
@@ -1205,10 +1230,13 @@ mod tests {
             }
             assert_eq!(restarted.traversal_counts().1, 0, "at {at}");
         }
-        // Below its window the state costs a rebuild at the leaf; with a byte changed it is not taken. Each signs.
-        let restarted = from_top(&key.public_key(), &top).unwrap();
-        assert!(restarted.load_state(&state));
-        assert_eq!(restarted.sign(&message, first + 6), key.sign(&message, first + 6));
+        // Below its window the state costs a rebuild; with a byte changed it is not taken. Each signs. The window covers
+        // every leaf of this key once full, so the first part takes a key of 256 leaves.
+        let wide = LeanXmssTraversalKey::generate(&seed, 8, 2, 4, 2).unwrap();
+        wide.prepare(first + 100);
+        let restarted = LeanXmssTraversalKey::from_top_bytes(&seed, &wide.public_key(), &wide.top_to_bytes()).unwrap();
+        assert!(restarted.load_state(&wide.state_to_bytes().unwrap()));
+        assert_eq!(restarted.sign(&message, first + 6), wide.sign(&message, first + 6));
         assert_eq!(restarted.traversal_counts().1, 1);
         let restarted = from_top(&key.public_key(), &top).unwrap();
         assert!(!restarted.load_state(&bad));
@@ -1264,6 +1292,43 @@ mod tests {
             assert_eq!(key.sign(&message, leaf), expanded.sign(&message, leaf), "leaf {leaf}");
         }
         assert_eq!(key.traversal_counts().1, 0);
+    }
+
+    #[test]
+    fn a_restart_further_on_signs_the_last_messages_again_without_a_rebuild() {
+        let seed = [17; SECRET_KEY_LEN];
+        let key = LeanXmssTraversalKey::generate(&seed, 10, 4, 8, 4).unwrap();
+        let expanded = LeanXmssExpandedSecretKey::pruned(&seed, 10).unwrap();
+        let message = |leaf: LeafIndex| [leaf as u8; MESSAGE_LEN];
+        for leaf in 10..20 {
+            key.prepare(leaf);
+            key.sign(&message(leaf), leaf);
+        }
+        // Restarts 48 leaves past the last leaf signed, from the state and without one: the window holds the leaves
+        // from 63 below the restart's.
+        for state in [key.state_to_bytes(), None] {
+            let restarted =
+                LeanXmssTraversalKey::from_top_bytes(&seed, &expanded.public_key(), &key.top_to_bytes()).unwrap();
+            if let Some(state) = &state {
+                assert!(restarted.load_state(state));
+            }
+            restarted.prepare(19 + 48);
+            for leaf in [19, 10, 19 + 48 - 63] {
+                assert_eq!(
+                    restarted.sign(&message(leaf), leaf),
+                    expanded.sign(&message(leaf), leaf),
+                    "leaf {leaf}"
+                );
+            }
+            assert_eq!(restarted.traversal_counts().1, 0, "with a state: {}", state.is_some());
+            // A prepare below the window leaves the traversal where it is.
+            restarted.prepare(0);
+            assert_eq!(restarted.sign(&message(68), 68), expanded.sign(&message(68), 68));
+            assert_eq!(restarted.traversal_counts().1, 0);
+            // A leaf below the window rebuilds.
+            assert_eq!(restarted.sign(&message(3), 3), expanded.sign(&message(3), 3));
+            assert_eq!(restarted.traversal_counts().1, 1);
+        }
     }
 
     #[test]
