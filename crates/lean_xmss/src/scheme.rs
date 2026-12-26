@@ -105,7 +105,7 @@ pub struct LeanXmssExpandedSecretKey {
     key_seed: SecretKey,
     pub(crate) sk_prf: SkPrf,
     public_key: LeanXmssPublicKey,
-    tree: Tree,
+    pub(crate) tree: Tree,
     paths: std::sync::Mutex<Paths>,
 }
 
@@ -138,7 +138,7 @@ pub fn key_gen(key_seed: &SecretKey) -> (LeanXmssExpandedSecretKey, LeanXmssPubl
 
 /// `0..=2^b - 1`, or `None` if `b > 32`.
 #[cfg(feature = "std")]
-fn pruned_leaves(b: u32) -> Option<RangeInclusive<LeafIndex>> {
+pub(crate) fn pruned_leaves(b: u32) -> Option<RangeInclusive<LeafIndex>> {
     (b <= LOG_LIFETIME as u32).then(|| 0..=((1u64 << b) - 1) as LeafIndex)
 }
 
@@ -274,28 +274,6 @@ impl LeanXmssExpandedSecretKey {
         signature
     }
 
-    /// The grind of a signature of `message` at `leaf_index`, and the first randomizer it counts from.
-    fn grind(&self, message: &Message, leaf_index: LeafIndex) -> (Grind, Randomizer) {
-        assert!(
-            self.leaf_indices().contains(&leaf_index),
-            "leaf index {leaf_index} is outside the pruned key's range"
-        );
-        let (pp, root) = (&self.public_key.public_param, &self.public_key.merkle_root);
-        let (input, base) = wots_grind_input(pp, root, &self.sk_prf, leaf_index, message);
-        (Grind::new(input, base), base)
-    }
-
-    /// The signature at `leaf_index` whose randomizer's digest has the digits `x`: their chain values and the path.
-    fn signature_of(&self, leaf_index: LeafIndex, randomizer: Randomizer, x: &[u8; V]) -> LeanXmssSignature {
-        let (pp, seed) = (&self.public_key.public_param, &self.key_seed);
-        LeanXmssSignature {
-            leaf_index,
-            randomizer,
-            chain_values: wots_open(pp, seed, leaf_index, x),
-            path: self.paths().path(&self.tree, pp, seed, leaf_index, 1),
-        }
-    }
-
     /// Hashes ahead what a signature at `leaf_index` needs, so that a signer can start at its next leaf (after a
     /// restart or a jump) without the first signature paying for it. Signatures do not depend on it.
     pub fn prepare(&self, leaf_index: LeafIndex) {
@@ -315,6 +293,53 @@ impl LeanXmssExpandedSecretKey {
     /// The leaf indices the key signs at: `0..=2^b - 1`.
     pub fn leaf_indices(&self) -> RangeInclusive<LeafIndex> {
         pruned_leaves(self.tree.b).expect("a key's b is at most 32")
+    }
+}
+
+/// A key that signs in the batches of [`sign_many_while`]: the grind of a signature, and the signature once the grind
+/// has found its randomizer.
+#[cfg(feature = "std")]
+pub(crate) trait BatchKey: Sync {
+    /// The grind of a signature of `message` at `leaf_index`, and the first randomizer it counts from.
+    fn grind(&self, message: &Message, leaf_index: LeafIndex) -> (Grind, Randomizer);
+
+    /// The signature of `message` at `leaf_index` whose randomizer's digest has the digits `x`: their chain values and
+    /// the path.
+    fn signature_of(
+        &self,
+        message: &Message,
+        leaf_index: LeafIndex,
+        randomizer: Randomizer,
+        x: &[u8; V],
+    ) -> LeanXmssSignature;
+}
+
+#[cfg(feature = "std")]
+impl BatchKey for LeanXmssExpandedSecretKey {
+    fn grind(&self, message: &Message, leaf_index: LeafIndex) -> (Grind, Randomizer) {
+        assert!(
+            self.leaf_indices().contains(&leaf_index),
+            "leaf index {leaf_index} is outside the pruned key's range"
+        );
+        let (pp, root) = (&self.public_key.public_param, &self.public_key.merkle_root);
+        let (input, base) = wots_grind_input(pp, root, &self.sk_prf, leaf_index, message);
+        (Grind::new(input, base), base)
+    }
+
+    fn signature_of(
+        &self,
+        _message: &Message,
+        leaf_index: LeafIndex,
+        randomizer: Randomizer,
+        x: &[u8; V],
+    ) -> LeanXmssSignature {
+        let (pp, seed) = (&self.public_key.public_param, &self.key_seed);
+        LeanXmssSignature {
+            leaf_index,
+            randomizer,
+            chain_values: wots_open(pp, seed, leaf_index, x),
+            path: self.paths().path(&self.tree, pp, seed, leaf_index, 1),
+        }
     }
 }
 
@@ -367,6 +392,17 @@ pub fn sign_many_while(
     wanted: impl Fn(usize) -> bool + Sync,
     each: impl Fn(usize, LeanXmssSignature) + Sync,
 ) {
+    sign_jobs_while(jobs, threads, wanted, each);
+}
+
+/// [`sign_many_while`] for any key that signs in batches.
+#[cfg(feature = "std")]
+pub(crate) fn sign_jobs_while<K: BatchKey>(
+    jobs: &[(&K, &Message, LeafIndex)],
+    threads: usize,
+    wanted: impl Fn(usize) -> bool + Sync,
+    each: impl Fn(usize, LeanXmssSignature) + Sync,
+) {
     use std::sync::{
         OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
@@ -386,7 +422,7 @@ pub fn sign_many_while(
                 let (grind, base) = grinds[k].get_or_init(|| sk.grind(message, leaf));
                 grind.work();
                 let (c, x) = grind.finish().expect("an admissible encoding");
-                each(k, sk.signature_of(leaf, randomizer_plus(base, c), &x));
+                each(k, sk.signature_of(message, leaf, randomizer_plus(base, c), &x));
                 continue;
             }
             // Every job is taken: join a grind still running.

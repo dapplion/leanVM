@@ -25,6 +25,8 @@ mod pool;
 #[cfg(test)]
 mod reference;
 mod scheme;
+#[cfg(feature = "std")]
+mod traversal;
 mod tree;
 mod wots;
 
@@ -36,6 +38,8 @@ use wots::*;
 #[cfg(feature = "std")]
 pub use scheme::{LeanXmssExpandedSecretKey, key_gen, sign, sign_many, sign_many_each, sign_many_while};
 pub use scheme::{LeanXmssPublicKey, LeanXmssSignature, verify};
+#[cfg(feature = "std")]
+pub use traversal::{LeanXmssTraversalKey, WINDOW, sign_many_traversal_while};
 
 /// The byte count of a [`SecretKey`].
 pub const SECRET_KEY_LEN: usize = 32;

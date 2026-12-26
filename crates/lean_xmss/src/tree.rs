@@ -39,7 +39,7 @@ fn node_or_surrogate(pp: &PublicParam, seed: &SecretKey, nodes: &[Digest], first
 
 /// The surrogate node `j` of `level`: the first `n` bytes of SHAKE256 of `P | ADRSc(SURROGATE, 0, level, j) | S`.
 #[cfg(feature = "std")]
-fn surrogate(pp: &PublicParam, seed: &SecretKey, level: usize, j: u32) -> Digest {
+pub(crate) fn surrogate(pp: &PublicParam, seed: &SecretKey, level: usize, j: u32) -> Digest {
     let mut out = [[0; N]];
     secrets(pp, seed, &adrs(ADRS_SURROGATE, 0, level as u32, j), &mut out);
     out[0]
