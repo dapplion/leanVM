@@ -436,7 +436,7 @@ impl Bds {
             stack.push((node, level));
         }
         let used: usize = treehash.iter().map(|instance| usize::from(instance.used)).sum();
-        (rest.is_empty() && next < 1 << height && used == stack.len()).then_some(Self {
+        (rest.is_empty() && next <= 1 << height && used == stack.len()).then_some(Self {
             height,
             k,
             next,
@@ -585,7 +585,8 @@ pub struct LeanXmssTraversalKey {
     above: Vec<Digest>,
     /// Leaves ahead beyond which a signature rebuilds the traversal rather than moving it on.
     jump: u64,
-    traversal: Mutex<Traversal>,
+    /// `None` until the first signature, [`Self::prepare`] or [`Self::load_state`].
+    traversal: Mutex<Option<Traversal>>,
 }
 
 impl Drop for LeanXmssTraversalKey {
@@ -609,7 +610,8 @@ impl LeanXmssTraversalKey {
     /// `b` = `height` (32: the full key), hashing every one-time key once over up to `threads` threads. It keeps
     /// level `top_level` of its tree (`2^(height - top_level)` nodes) and BDS's parameter `k` (from 2 to the height,
     /// of the height's parity: `2^k - k - 1` nodes kept, about `(height - k) / 2` one-time keys hashed a signature).
-    /// `None` if the parameters are out of range.
+    /// `None` if the parameters are out of range. The first signature or [`Self::prepare`] makes the traversal, at
+    /// its leaf.
     pub fn generate(key_seed: &SecretKey, height: usize, k: usize, top_level: usize, threads: usize) -> Option<Self> {
         let leaves = key_leaves(height)?;
         if top_level > height {
@@ -625,15 +627,13 @@ impl LeanXmssTraversalKey {
             level: top_level,
             nodes: level_nodes(&nodes, height, top_level, threads),
         };
-        let at = *leaves.start();
-        let key = Self::with_top(key_seed, &pp, &sk_prf, leaves, height, k, top, None, at, threads);
+        let key = Self::with_top(key_seed, &pp, &sk_prf, leaves, height, k, top);
         wipe(&mut sk_prf);
         crate::pool::scrub();
         key
     }
 
-    /// The key from its top level, with `traversal`, or else the traversal rebuilt at leaf index `at`.
-    #[allow(clippy::too_many_arguments)]
+    /// The key from its top level, with no traversal yet.
     fn with_top(
         key_seed: &SecretKey,
         pp: &PublicParam,
@@ -642,11 +642,8 @@ impl LeanXmssTraversalKey {
         height: usize,
         k: usize,
         top: Top,
-        traversal: Option<Traversal>,
-        at: LeafIndex,
-        threads: usize,
     ) -> Option<Self> {
-        if k < 2 || k > height || !(height - k).is_multiple_of(2) || !leaves.contains(&at) {
+        if k < 2 || k > height || !(height - k).is_multiple_of(2) {
             return None;
         }
         let first = *leaves.start();
@@ -670,8 +667,6 @@ impl LeanXmssTraversalKey {
                 };
                 node(pp, level + 1, j >> 1, &children)
             });
-        let traversal = traversal
-            .unwrap_or_else(|| Traversal::new(Bds::restore(&nodes, height, k, &top, u64::from(at - first), threads)));
         // Rebuilding costs about three nodes of the top level's leaves; moving on, about `(height - k) / 2 + 1` a leaf.
         let jump = (3u64 << top.level) / ((height - k) as u64 / 2 + 1);
         Some(Self {
@@ -687,7 +682,7 @@ impl LeanXmssTraversalKey {
             top,
             above: siblings,
             jump,
-            traversal: Mutex::new(traversal),
+            traversal: Mutex::new(None),
         })
     }
 
@@ -700,33 +695,24 @@ impl LeanXmssTraversalKey {
         self.leaves.clone()
     }
 
-    /// The top level the key keeps, which holds no secret: its block's first and last leaf, the level, its nodes. With
-    /// the seed and the public key, enough to make the key again at any leaf ([`Self::from_top_bytes`]).
+    /// The top level the key keeps, which holds no secret: its first and last leaf, the level, `k`, the level's nodes.
+    /// With the seed and the public key, enough to make the key again at any leaf ([`Self::from_top_bytes`]).
     pub fn top_to_bytes(&self) -> Vec<u8> {
         let mut out = [self.leaves.start().to_le_bytes(), self.leaves.end().to_le_bytes()].concat();
-        out.push(self.top.level as u8);
+        out.extend([self.top.level as u8, self.k as u8]);
         out.extend(self.top.nodes.as_flattened());
         out
     }
 
-    /// The key from its seed, its public key and [`Self::top_to_bytes`]. Its traversal is `state`
-    /// ([`Self::state_to_bytes`]) if that is a state of this key from which leaf index `at` signs without a rebuild (in
-    /// its window or ahead of it), and is rebuilt at `at` otherwise. `None` if the level does not hash to the public
-    /// key's root, the range does not give its public parameter, or the parameters are out of range. `public_key` must be
-    /// authentic, as for [`LeanXmssExpandedSecretKey::from_cache_bytes`].
-    #[allow(clippy::too_many_arguments)]
-    pub fn from_top_bytes(
-        key_seed: &SecretKey,
-        public_key: &LeanXmssPublicKey,
-        bytes: &[u8],
-        state: Option<&[u8]>,
-        k: usize,
-        at: LeafIndex,
-        threads: usize,
-    ) -> Option<Self> {
+    /// The key from its seed, its public key and [`Self::top_to_bytes`], with no traversal yet: give it its state
+    /// ([`Self::load_state`]), then the first signature or [`Self::prepare`] moves on from there, or rebuilds the
+    /// traversal at its leaf if the state is below the leaf's window or far behind it. `None` if the level does not hash
+    /// to the public key's root, the range does not give its public parameter, or the parameters are out of range.
+    /// `public_key` must be authentic, as for [`LeanXmssExpandedSecretKey::from_cache_bytes`].
+    pub fn from_top_bytes(key_seed: &SecretKey, public_key: &LeanXmssPublicKey, bytes: &[u8]) -> Option<Self> {
         let (first, rest) = bytes.split_first_chunk::<4>()?;
         let (last, rest) = rest.split_first_chunk::<4>()?;
-        let (&level, nodes) = rest.split_first()?;
+        let (&[level, k], nodes) = rest.split_first_chunk::<2>()?;
         let leaves = LeafIndex::from_le_bytes(*first)..=LeafIndex::from_le_bytes(*last);
         let height = (u64::from(*leaves.end()) - u64::from(*leaves.start()) + 1).checked_ilog2()? as usize;
         key_leaves(height).filter(|key| *key == leaves && usize::from(level) <= height)?;
@@ -741,17 +727,8 @@ impl LeanXmssTraversalKey {
             level: usize::from(level),
             nodes: nodes.to_vec(),
         };
-        let local = u64::from(at.checked_sub(*leaves.start())?);
-        let traversal = state.and_then(|bytes| {
-            let (body, tag) = bytes.split_last_chunk::<TAG_LEN>()?;
-            let tagged = state_tag(public_key, key_seed, body) == *tag;
-            tagged
-                .then(|| Traversal::from_bytes(body, height, k))
-                .flatten()
-                .filter(|traversal| traversal.first <= local)
-        });
         let key = (pp == public_key.public_param)
-            .then(|| Self::with_top(key_seed, &pp, &sk_prf, leaves, height, k, top, traversal, at, threads))
+            .then(|| Self::with_top(key_seed, &pp, &sk_prf, leaves, height, usize::from(k), top))
             .flatten()
             .filter(|key| key.public_key == *public_key);
         wipe(&mut sk_prf);
@@ -759,19 +736,20 @@ impl LeanXmssTraversalKey {
         key
     }
 
-    /// The traversal's state, to keep across a restart and give to [`Self::from_top_bytes`] or [`Self::load_state`]:
-    /// public nodes (the BDS state, about 2 KB for the specification's key with `k` 2, and the window's paths, up to
-    /// 10 KB), and a tag keyed by the seed.
-    pub fn state_to_bytes(&self) -> Vec<u8> {
-        let mut out = self.traversal().to_bytes();
+    /// The traversal's state, to keep across a restart and give to [`Self::load_state`]: public nodes (the BDS state,
+    /// about 2 KB for the specification's key with `k` 2, and the window's paths, up to 10 KB), and a tag keyed by the
+    /// seed. `None` until the key has a traversal.
+    pub fn state_to_bytes(&self) -> Option<Vec<u8>> {
+        let mut out = self.traversal().as_ref()?.to_bytes();
         let tag = state_tag(&self.public_key, &self.key_seed, &out);
         out.extend(tag);
-        out
+        Some(out)
     }
 
-    /// Takes the state of [`Self::state_to_bytes`] if its tag is this key's and it is a state of this key's block: a
-    /// restart then moves on from it rather than rebuilding the traversal. Whether it is taken. A state that is wrong
-    /// anyway can only cost a rebuild: every signature is verified before it is returned.
+    /// Takes the state of [`Self::state_to_bytes`] in place of the traversal if its tag is this key's and it is a state
+    /// of this key's tree: a restart then moves on from it rather than rebuilding the traversal. Whether it is taken. A
+    /// state that is old or wrong anyway can only cost moving on or a rebuild: every signature is verified before it is
+    /// returned.
     pub fn load_state(&self, bytes: &[u8]) -> bool {
         let Some((body, tag)) = bytes.split_last_chunk::<TAG_LEN>() else {
             return false;
@@ -782,13 +760,18 @@ impl LeanXmssTraversalKey {
         let Some(loaded) = Traversal::from_bytes(body, self.height, self.k) else {
             return false;
         };
-        *self.traversal() = loaded;
+        *self.traversal() = Some(loaded);
         true
     }
 
     /// Moves the traversal on so that a signature at `leaf_index` takes its path from the window, as a signer does
-    /// between messages. Signatures do not depend on it.
+    /// between messages, or makes it there. Signatures do not depend on it.
     pub fn prepare(&self, leaf_index: LeafIndex) {
+        self.prepare_on(leaf_index, 1);
+    }
+
+    /// [`Self::prepare`] over up to `threads` threads, which a rebuild uses.
+    pub fn prepare_on(&self, leaf_index: LeafIndex, threads: usize) {
         if self.leaves.contains(&leaf_index) {
             let (pp, seed) = (&self.public_key.public_param, &self.key_seed);
             let nodes = KeyNodes {
@@ -797,7 +780,7 @@ impl LeanXmssTraversalKey {
                 first: *self.leaves.start(),
             };
             let local = u64::from(leaf_index - self.leaves.start());
-            self.traversal().path(&nodes, &self.top, local, self.jump, 1);
+            self.low_path(&nodes, local, threads);
             crate::pool::scrub();
         }
     }
@@ -856,8 +839,7 @@ impl LeanXmssTraversalKey {
         if !verify(&self.public_key, message, &signature) {
             let mut traversal = self.traversal();
             let bds = Bds::restore(&nodes, self.height, self.k, &self.top, local, threads);
-            *traversal = Traversal::new(bds);
-            traversal.rebuilds += 1;
+            traversal.insert(Traversal::new(bds)).rebuilds += 1;
             drop(traversal);
             signature.path = self.path(&nodes, local, threads);
             assert!(verify(&self.public_key, message, &signature), "a rebuilt path verifies");
@@ -866,26 +848,38 @@ impl LeanXmssTraversalKey {
     }
 
     fn path(&self, nodes: &KeyNodes<'_>, local: u64, threads: usize) -> [Digest; LOG_LIFETIME] {
-        let low = self.traversal().path(nodes, &self.top, local, self.jump, threads);
+        let low = self.low_path(nodes, local, threads);
         let mut path = [[0; N]; LOG_LIFETIME];
         path[..self.height].copy_from_slice(&low);
         path[self.height..].copy_from_slice(&self.above);
         path
     }
 
-    fn traversal(&self) -> std::sync::MutexGuard<'_, Traversal> {
+    /// The path below the top of the tree of leaf `local`, the traversal made there first if the key has none.
+    fn low_path(&self, nodes: &KeyNodes<'_>, local: u64, threads: usize) -> Vec<Digest> {
+        let mut traversal = self.traversal();
+        let traversal = traversal
+            .get_or_insert_with(|| Traversal::new(Bds::restore(nodes, self.height, self.k, &self.top, local, threads)));
+        traversal.path(nodes, &self.top, local, self.jump, threads)
+    }
+
+    fn traversal(&self) -> std::sync::MutexGuard<'_, Option<Traversal>> {
         self.traversal.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// The bytes of memory the key holds beside itself: the traversal, the window and the top level.
     pub fn heap_bytes(&self) -> usize {
-        self.traversal().heap_bytes() + self.top.nodes.capacity() * N + self.above.capacity() * N
+        self.traversal().as_ref().map_or(0, Traversal::heap_bytes)
+            + self.top.nodes.capacity() * N
+            + self.above.capacity() * N
     }
 
-    /// One-time keys hashed and traversal rebuilds since the key was made or its state loaded.
+    /// One-time keys hashed and traversal rebuilds since the key's traversal was made or its state loaded, not counting
+    /// the traversal's first making.
     pub fn traversal_counts(&self) -> (u64, u64) {
-        let traversal = self.traversal();
-        (traversal.leaves_hashed, traversal.rebuilds)
+        self.traversal()
+            .as_ref()
+            .map_or((0, 0), |traversal| (traversal.leaves_hashed, traversal.rebuilds))
     }
 }
 
@@ -1061,10 +1055,11 @@ mod tests {
         for leaf in first..first + 21 {
             key.sign(&message, leaf);
         }
-        let state = key.state_to_bytes();
+        let state = key.state_to_bytes().unwrap();
         let other = LeanXmssTraversalKey::generate(&seed, 6, 2, 3, 2).unwrap();
+        assert_eq!(other.state_to_bytes(), None);
         assert!(other.load_state(&state));
-        assert_eq!(other.traversal().to_bytes(), key.traversal().to_bytes());
+        assert_eq!(other.state_to_bytes().unwrap(), state);
         // One byte changed, the tag cut, or another key's state: refused.
         let mut bad = state.clone();
         bad[20] ^= 1;
@@ -1072,34 +1067,52 @@ mod tests {
         assert!(!other.load_state(&state[..state.len() - 1]));
         let stranger = LeanXmssTraversalKey::generate(&[6; SECRET_KEY_LEN], 6, 2, 3, 2).unwrap();
         assert!(!stranger.load_state(&state));
-        // The top level: refused under another public key or with a node changed.
+        // The top level: refused under another public key, with a node changed, `k` changed or cut short.
         let top = key.top_to_bytes();
-        let from_top = |public_key: &LeanXmssPublicKey, top: &[u8], state: Option<&[u8]>, at: LeafIndex| {
-            LeanXmssTraversalKey::from_top_bytes(&seed, public_key, top, state, 2, at, 1)
-        };
-        assert!(from_top(&key.public_key(), &top, None, first + 9).is_some());
-        assert!(from_top(&stranger.public_key(), &top, None, first).is_none());
-        let mut bad_top = top.clone();
-        bad_top[12] ^= 1;
-        assert!(from_top(&key.public_key(), &bad_top, None, first).is_none());
-        assert!(from_top(&key.public_key(), &bad_top, Some(&state), first + 20).is_none());
+        let from_top =
+            |public_key: &LeanXmssPublicKey, top: &[u8]| LeanXmssTraversalKey::from_top_bytes(&seed, public_key, top);
+        let restarted = from_top(&key.public_key(), &top).unwrap();
+        assert_eq!(
+            (restarted.state_to_bytes(), restarted.top_to_bytes()),
+            (None, top.clone())
+        );
+        assert_eq!(restarted.sign(&message, first + 9), key.sign(&message, first + 9));
+        assert!(from_top(&stranger.public_key(), &top).is_none());
+        for (i, change) in [(12, 1), (9, 2), (9, 1)] {
+            let mut bad_top = top.clone();
+            bad_top[i] ^= change;
+            assert!(from_top(&key.public_key(), &bad_top).is_none(), "byte {i}");
+        }
+        assert!(from_top(&key.public_key(), &top[..top.len() - 1]).is_none());
         // With the state, a leaf in its window or ahead of it signs without a rebuild, as the key it came from signs.
         key.prepare(first + 22);
-        let state = key.state_to_bytes();
+        let state = key.state_to_bytes().unwrap();
         for at in [first + 7, first + 21, first + 23, first + 30] {
-            let restarted = from_top(&key.public_key(), &top, Some(&state), at).unwrap();
-            assert_eq!(restarted.state_to_bytes(), state, "at {at}");
+            let restarted = from_top(&key.public_key(), &top).unwrap();
+            assert!(restarted.load_state(&state));
+            assert_eq!(restarted.state_to_bytes().unwrap(), state, "at {at}");
+            restarted.prepare_on(at, 2);
             for leaf in at..at + 3 {
                 assert_eq!(restarted.sign(&message, leaf), key.sign(&message, leaf), "leaf {leaf}");
             }
             assert_eq!(restarted.traversal_counts().1, 0, "at {at}");
         }
-        // Below its window, or with a byte changed, the state is not taken: the key rebuilds at the leaf and signs.
-        for (state, at) in [(state.clone(), first + 6), (bad, first + 21)] {
-            let restarted = from_top(&key.public_key(), &top, Some(&state), at).unwrap();
-            assert_eq!(restarted.traversal().bds.next, u64::from(at - first));
-            assert_eq!(restarted.sign(&message, at), key.sign(&message, at));
+        // Below its window the state costs a rebuild at the leaf; with a byte changed it is not taken. Each signs.
+        let restarted = from_top(&key.public_key(), &top).unwrap();
+        assert!(restarted.load_state(&state));
+        assert_eq!(restarted.sign(&message, first + 6), key.sign(&message, first + 6));
+        assert_eq!(restarted.traversal_counts().1, 1);
+        let restarted = from_top(&key.public_key(), &top).unwrap();
+        assert!(!restarted.load_state(&bad));
+        assert_eq!(restarted.sign(&message, first + 21), key.sign(&message, first + 21));
+        // The state after the last leaf, whose window can still sign again.
+        let last = *key.leaf_indices().end();
+        for leaf in last - 3..=last {
+            key.sign(&message, leaf);
         }
+        assert!(restarted.load_state(&key.state_to_bytes().unwrap()));
+        assert_eq!(restarted.sign(&message, last - 1), key.sign(&message, last - 1));
+        assert_eq!(restarted.traversal_counts().1, 0);
     }
 
     /// The same signatures as the expanded key over the same block, in order, a little out of order, after jumps and
@@ -1179,7 +1192,7 @@ mod tests {
         let message = [3; MESSAGE_LEN];
         key.sign(&message, 0);
         // A node of the next paths changed in memory, as a state from a bad disk would after its tag was checked.
-        key.traversal().bds.auth[5][0] ^= 1;
+        key.traversal().as_mut().unwrap().bds.auth[5][0] ^= 1;
         assert_eq!(key.sign(&message, 1), expanded.sign(&message, 1));
         assert_eq!(key.traversal_counts().1, 1);
     }

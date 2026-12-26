@@ -356,11 +356,9 @@ fn traversal_keys_sign_as_the_original() {
         for (leaf, m, _) in before {
             fresh.sign(m, *leaf);
         }
-        let at = after.first().map_or(0, |(leaf, _, _)| *leaf);
-        let state = fresh.state_to_bytes();
-        let restarted =
-            LeanXmssTraversalKey::from_top_bytes(&key.seed, &pk, &fresh.top_to_bytes(), Some(&state), k, at, 2)
-                .unwrap();
+        let restarted = LeanXmssTraversalKey::from_top_bytes(&key.seed, &pk, &fresh.top_to_bytes()).unwrap();
+        assert!(restarted.load_state(&fresh.state_to_bytes().unwrap()), "b = {}", key.b);
+        restarted.prepare_on(after.first().map_or(0, |(leaf, _, _)| *leaf), 2);
         for (leaf, m, digest) in after {
             assert_eq!(
                 digest_at(&restarted.sign(m, *leaf)),
