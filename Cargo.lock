@@ -679,6 +679,7 @@ version = "0.1.0"
 dependencies = [
  "keccak256",
  "rand",
+ "sha3",
 ]
 
 [[package]]

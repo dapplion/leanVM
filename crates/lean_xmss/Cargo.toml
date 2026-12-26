@@ -16,6 +16,7 @@ keccak256.workspace = true
 
 [dev-dependencies]
 rand.workspace = true
+sha3.workspace = true
 
 [[test]]
 name = "lean_xmss"
