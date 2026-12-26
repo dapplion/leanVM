@@ -662,9 +662,9 @@ impl LeanXmssTraversalKey {
     }
 
     /// A key over every leaf index whose top level `top_level` is made up but for node 0, which is hashed from its
-    /// leaves: its signatures at the first `2^top_level` leaves verify under its own public key, which is not the seed's.
-    /// A key of the specification's height for tests and benchmarks, that hashes `2^top_level` one-time keys rather than
-    /// `2^32`. `None` if the parameters are out of range.
+    /// leaves: its signatures at the first `2^top_level` leaves verify under its own public key, which is not the
+    /// seed's. A key of the specification's height for tests and benchmarks, that hashes `2^top_level` one-time keys
+    /// rather than `2^32`. `None` if the parameters are out of range.
     #[cfg(any(test, feature = "stand-in-keys"))]
     pub fn stand_in(key_seed: &SecretKey, k: usize, top_level: usize, threads: usize) -> Option<Self> {
         let leaves = key_leaves(LOG_LIFETIME)?;
@@ -768,8 +768,8 @@ impl LeanXmssTraversalKey {
 
     /// The key from its seed, its public key and [`Self::top_to_bytes`], with no traversal yet: give it its state
     /// ([`Self::load_state`]), then the first signature or [`Self::prepare`] moves on from there, or rebuilds the
-    /// traversal at its leaf if the state is below the leaf's window or far behind it. `None` if the level does not hash
-    /// to the public key's root, the range does not give its public parameter, or the parameters are out of range.
+    /// traversal at its leaf if the state is below the leaf's window or far behind it. `None` if the level does not
+    /// hash to the public key's root, the range does not give its public parameter, or the parameters are out of range.
     /// `public_key` must be authentic, as for [`LeanXmssExpandedSecretKey::from_cache_bytes`].
     pub fn from_top_bytes(key_seed: &SecretKey, public_key: &LeanXmssPublicKey, bytes: &[u8]) -> Option<Self> {
         let (first, rest) = bytes.split_first_chunk::<4>()?;
@@ -798,10 +798,10 @@ impl LeanXmssTraversalKey {
         key
     }
 
-    /// The key from its seed, its public key and the bytes of [`LeanXmssExpandedSecretKey::cache_to_bytes`] (level 10 of
-    /// its tree), keeping level `top_level` of its tree and BDS's parameter `k` as [`Self::generate`] does: a level at or
-    /// above 10 is hashed from the cache's nodes, with no one-time key. `None` if `top_level` is below 10 or above the
-    /// key's height, and as for [`Self::from_top_bytes`]. `public_key` must be authentic, as there.
+    /// The key from its seed, its public key and the bytes of [`LeanXmssExpandedSecretKey::cache_to_bytes`] (level 10
+    /// of its tree), keeping level `top_level` of its tree and BDS's parameter `k` as [`Self::generate`] does: a level
+    /// at or above 10 is hashed from the cache's nodes, with no one-time key. `None` if `top_level` is below 10 or
+    /// above the key's height, and as for [`Self::from_top_bytes`]. `public_key` must be authentic, as there.
     pub fn from_expanded_cache_bytes(
         key_seed: &SecretKey,
         public_key: &LeanXmssPublicKey,
@@ -1014,9 +1014,9 @@ impl BatchKey for LeanXmssTraversalKey {
     }
 }
 
-/// [`sign_many_while`] for traversal keys: each job's signature is the one [`LeanXmssTraversalKey::sign`] makes, verified
-/// before `each` gets it. Jobs of one key may finish in any order: a key's later leaves move its traversal on, and its
-/// earlier ones take their paths from its window.
+/// [`sign_many_while`] for traversal keys: each job's signature is the one [`LeanXmssTraversalKey::sign`] makes,
+/// verified before `each` gets it. Jobs of one key may finish in any order: a key's later leaves move its traversal on,
+/// and its earlier ones take their paths from its window.
 ///
 /// # Panics
 ///
