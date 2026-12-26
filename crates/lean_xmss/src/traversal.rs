@@ -1,7 +1,7 @@
 //! A key that keeps only what its next signatures need: the path of the next leaf, updated by Merkle tree traversal
-//! (the BDS algorithm, as RFC 8391's fast XMSS keeps it, with its parameter `k`), the paths of the last
-//! [`WINDOW`] leaves for messages signed out of order or again, and one level of its tree near the top, from which a
-//! jump rebuilds the traversal. The same signatures as [`LeanXmssExpandedSecretKey`] over the same leaves.
+//! (the BDS algorithm, as RFC 8391's fast XMSS keeps it, with its parameter `k`), the paths of the last leaves, up to
+//! [`WINDOW`], for messages signed out of order or again, and one level of its tree near the top, from which a jump
+//! rebuilds the traversal. The same signatures as [`LeanXmssExpandedSecretKey`] over the same leaves.
 //!
 //! The key's leaves are those of the specification's `keygen S b`, `0..2^b` (`b` is `height` here, 32 for the full
 //! key). Above level `b`, the path's nodes are surrogates, as for [`LeanXmssExpandedSecretKey::pruned`] with that `b`.
@@ -20,6 +20,9 @@ use crate::*;
 /// start and `48 + 32 * (n - 1)` after `n`, so it signs its last messages again after up to 31 starts. Neighbouring
 /// paths share most of their nodes, and the window keeps each once: about `2 * WINDOW + height` nodes, 42 KB for the
 /// specification's key.
+///
+/// A key keeps at most `jump + 1` leaves: a leaf further below rebuilds for about what moving on `jump` leaves costs.
+/// So a key below `2^22` leaves keeps fewer, 25 for one of `2^16` leaves (2 KB).
 pub const WINDOW: usize = 1024;
 
 /// The rounds whose one-time keys [`Bds::round`] hashes at once.
@@ -511,16 +514,25 @@ fn leaves_of(nodes: &impl Nodes, indices: &[u64], threads: usize) -> Vec<Digest>
 struct Window {
     first: u64,
     len: u64,
+    /// The most leaves it keeps.
+    most: u64,
     levels: Vec<VecDeque<Digest>>,
 }
 
 impl Window {
-    fn new(height: usize, first: u64) -> Self {
+    /// The most leaves the window of a key whose jump is `jump` keeps: [`WINDOW`], and no more than `jump + 1`.
+    fn most(jump: u64) -> u64 {
+        (WINDOW as u64).min(jump + 1)
+    }
+
+    fn new(height: usize, first: u64, jump: u64) -> Self {
+        let most = Self::most(jump);
         Self {
             first,
             len: 0,
+            most,
             levels: (0..height)
-                .map(|level| VecDeque::with_capacity((WINDOW >> level) + 2))
+                .map(|level| VecDeque::with_capacity((most >> level) as usize + 2))
                 .collect(),
         }
     }
@@ -598,9 +610,9 @@ pub(crate) struct Traversal {
 }
 
 impl Traversal {
-    fn new(bds: Bds) -> Self {
+    fn new(bds: Bds, jump: u64) -> Self {
         Self {
-            window: Window::new(bds.height, bds.next),
+            window: Window::new(bds.height, bds.next, jump),
             bds,
             leaves_hashed: 0,
             rebuilds: 0,
@@ -619,12 +631,13 @@ impl Traversal {
         out
     }
 
-    /// The traversal of [`Self::to_bytes`], if the bytes are one of a block of height `height` with `k`.
-    fn from_bytes(bytes: &[u8], height: usize, k: usize) -> Option<Self> {
+    /// The traversal of [`Self::to_bytes`], if the bytes are one of a block of height `height` with `k`, for a key
+    /// whose jump is `jump`.
+    fn from_bytes(bytes: &[u8], height: usize, k: usize, jump: u64) -> Option<Self> {
         let (len, rest) = bytes.split_first_chunk::<4>()?;
         let (first, mut rest) = rest.split_first_chunk::<8>()?;
         let (len, first) = (u64::from(u32::from_le_bytes(*len)), u64::from_le_bytes(*first));
-        let end = first.checked_add(len).filter(|_| len <= WINDOW as u64)?;
+        let end = first.checked_add(len).filter(|_| len <= Window::most(jump))?;
         let mut levels = Vec::with_capacity(height);
         for level in 0..height {
             let (nodes, tail) = rest.split_at_checked(Window::count(first, len, level) * N)?;
@@ -632,7 +645,7 @@ impl Traversal {
             rest = tail;
         }
         let bds = Bds::from_bytes(rest, height, k).filter(|bds| bds.next == end)?;
-        let mut traversal = Self::new(bds);
+        let mut traversal = Self::new(bds, jump);
         traversal.window.first = first;
         traversal.window.len = len;
         for (nodes, read) in traversal.window.levels.iter_mut().zip(levels) {
@@ -654,7 +667,7 @@ impl Traversal {
             self.rebuilds += 1;
         }
         while self.bds.next <= leaf {
-            if self.window.len == WINDOW as u64 {
+            if self.window.len == self.window.most {
                 self.window.pop();
             }
             self.window.push(&self.bds.auth);
@@ -692,9 +705,9 @@ fn state_tag(public_key: &LeanXmssPublicKey, key_seed: &SecretKey, body: &[u8]) 
 /// level, the window's paths and the traversal), where [`LeanXmssExpandedSecretKey`] keeps its tree from level 10 up
 /// (160 MiB). The same signatures.
 ///
-/// Leaf indices are signed in increasing order: a leaf at most [`WINDOW`] below the highest one signed signs at once,
-/// a leaf ahead moves the traversal on (about `(height - k) / 2 + 1` one-time keys hashed a leaf), and a leaf below
-/// the window or far ahead rebuilds the traversal there from the top level it keeps.
+/// Leaf indices are signed in increasing order: a leaf in the window, up to [`WINDOW`] below the highest one signed,
+/// signs at once, a leaf ahead moves the traversal on (about `(height - k) / 2 + 1` one-time keys hashed a leaf), and
+/// a leaf below the window or far ahead rebuilds the traversal there from the top level it keeps.
 pub struct LeanXmssTraversalKey {
     key_seed: SecretKey,
     sk_prf: SkPrf,
@@ -958,7 +971,7 @@ impl LeanXmssTraversalKey {
         if state_tag(&self.public_key, &self.key_seed, body) != *tag {
             return false;
         }
-        let Some(loaded) = Traversal::from_bytes(body, self.height, self.k) else {
+        let Some(loaded) = Traversal::from_bytes(body, self.height, self.k, self.jump) else {
             return false;
         };
         *self.traversal() = Some(loaded);
@@ -1078,7 +1091,10 @@ impl LeanXmssTraversalKey {
     /// A traversal made from the top level for a signature at leaf `local`, at [`rebuild_leaf`].
     fn made_at(&self, nodes: &KeyNodes<'_>, local: u64, threads: usize) -> Traversal {
         let at = rebuild_leaf(local, self.jump);
-        Traversal::new(Bds::restore(nodes, self.height, self.k, &self.top, at, threads))
+        Traversal::new(
+            Bds::restore(nodes, self.height, self.k, &self.top, at, threads),
+            self.jump,
+        )
     }
 
     fn traversal(&self) -> std::sync::MutexGuard<'_, Option<Traversal>> {
@@ -1127,7 +1143,7 @@ impl BatchKey for LeanXmssTraversalKey {
 
 /// [`sign_many_while`] for traversal keys: each job's signature is the one [`LeanXmssTraversalKey::sign`] makes,
 /// verified before `each` gets it. Jobs of one key may finish in any order: a key's later leaves move its traversal on,
-/// and its earlier ones, up to [`WINDOW`] leaves below, take their paths from its window.
+/// and its earlier ones, in its window, take their paths from it.
 ///
 /// # Panics
 ///
@@ -1306,7 +1322,8 @@ mod tests {
         // With the state, a leaf in its window or ahead of it signs without a rebuild, as the key it came from signs.
         key.prepare(first + 22);
         let state = key.state_to_bytes().unwrap();
-        for at in [first + 7, first + 21, first + 23, first + 30] {
+        // Its window holds 9 leaves, the jump of 8 and one.
+        for at in [first + 14, first + 21, first + 23, first + 30] {
             let restarted = from_top(&key.public_key(), &top).unwrap();
             assert!(restarted.load_state(&state));
             assert_eq!(restarted.state_to_bytes().unwrap(), state, "at {at}");
@@ -1316,13 +1333,10 @@ mod tests {
             }
             assert_eq!(restarted.traversal_counts().1, 0, "at {at}");
         }
-        // Below its window the state costs a rebuild; with a byte changed it is not taken. Each signs. The window covers
-        // every leaf of this key once full, so the first part takes a key of 256 leaves.
-        let wide = LeanXmssTraversalKey::generate(&seed, 8, 2, 4, 2).unwrap();
-        wide.prepare(first + 100);
-        let restarted = LeanXmssTraversalKey::from_top_bytes(&seed, &wide.public_key(), &wide.top_to_bytes()).unwrap();
-        assert!(restarted.load_state(&wide.state_to_bytes().unwrap()));
-        assert_eq!(restarted.sign(&message, first + 6), wide.sign(&message, first + 6));
+        // Below its window the state costs a rebuild; with a byte changed it is not taken. Each signs.
+        let restarted = from_top(&key.public_key(), &top).unwrap();
+        assert!(restarted.load_state(&state));
+        assert_eq!(restarted.sign(&message, first + 13), key.sign(&message, first + 13));
         assert_eq!(restarted.traversal_counts().1, 1);
         let restarted = from_top(&key.public_key(), &top).unwrap();
         assert!(!restarted.load_state(&bad));
@@ -1378,6 +1392,25 @@ mod tests {
             assert_eq!(key.sign(&message, leaf), expanded.sign(&message, leaf), "leaf {leaf}");
         }
         assert_eq!(key.traversal_counts().1, 0);
+    }
+
+    /// A key keeps no more leaves than its jump and one, where a rebuild costs about what moving on through them does:
+    /// all [`WINDOW`] for the specification's key, 25 for a key of `2^16` leaves.
+    #[test]
+    fn a_window_keeps_no_more_leaves_than_the_jump_and_one() {
+        let seed = [5; SECRET_KEY_LEN];
+        let message = [1; MESSAGE_LEN];
+        // Height 6, top level 3 and k 2: a jump of 8 leaves.
+        let key = LeanXmssTraversalKey::generate(&seed, 6, 2, 3, 2).unwrap();
+        let first = *key.leaf_indices().start();
+        for leaf in first..first + 21 {
+            key.sign(&message, leaf);
+        }
+        let traversal = key.traversal();
+        let window = &traversal.as_ref().unwrap().window;
+        assert_eq!((key.jump, window.most, window.len), (8, 9, 9));
+        let most = |height: usize, k: usize| Window::most((3u64 << (height - 10)) / ((height - k) as u64 / 2 + 1));
+        assert_eq!((most(32, 2), most(16, 2)), (WINDOW as u64, 25));
     }
 
     #[test]
