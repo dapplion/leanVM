@@ -304,13 +304,14 @@ pub(crate) trait BatchKey: Sync {
     fn grind(&self, message: &Message, leaf_index: LeafIndex) -> (Grind, Randomizer);
 
     /// The signature of `message` at `leaf_index` whose randomizer's digest has the digits `x`: their chain values and
-    /// the path.
+    /// the path, its hashing over up to `threads` threads.
     fn signature_of(
         &self,
         message: &Message,
         leaf_index: LeafIndex,
         randomizer: Randomizer,
         x: &[u8; V],
+        threads: usize,
     ) -> LeanXmssSignature;
 }
 
@@ -332,6 +333,7 @@ impl BatchKey for LeanXmssExpandedSecretKey {
         leaf_index: LeafIndex,
         randomizer: Randomizer,
         x: &[u8; V],
+        _threads: usize,
     ) -> LeanXmssSignature {
         let (pp, seed) = (&self.public_key.public_param, &self.key_seed);
         LeanXmssSignature {
@@ -422,7 +424,7 @@ pub(crate) fn sign_jobs_while<K: BatchKey>(
                 let (grind, base) = grinds[k].get_or_init(|| sk.grind(message, leaf));
                 grind.work();
                 let (c, x) = grind.finish().expect("an admissible encoding");
-                each(k, sk.signature_of(message, leaf, randomizer_plus(base, c), &x));
+                each(k, sk.signature_of(message, leaf, randomizer_plus(base, c), &x, threads));
                 continue;
             }
             // Every job is taken: join a grind still running.

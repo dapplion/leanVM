@@ -400,7 +400,7 @@ pub(crate) fn wots_public_leaves_on(
 const LEAVES_PER_THREAD: usize = 16;
 
 /// Leaves hashed stage by stage at once, few enough that the stages' buffers stay in the core's cache.
-const LEAF_GROUP: usize = 32;
+pub(crate) const LEAF_GROUP: usize = 32;
 
 /// [`wots_public_leaves`] of up to [`LEAF_GROUP`] keys: their chains' starts, then the chains in registers
 /// ([`keccak256::chain_many`]), then the leaves.

@@ -20,6 +20,10 @@ pub const WINDOW: usize = 16;
 /// The rounds whose one-time keys [`Bds::round`] hashes at once.
 const LOOKAHEAD: usize = 4;
 
+/// The rounds whose one-time keys a traversal moving on to a leaf further ahead hashes at once: pieces enough to share
+/// among the threads.
+const MOVE_AHEAD: u64 = 256;
+
 /// The leaves under a node that [`subtree_node`] hashes at once, on one thread.
 const BLOCK_LEVEL: usize = 10;
 
@@ -302,15 +306,15 @@ impl Bds {
     }
 
     /// Moves to the next leaf: its path, and `(height - k) / 2` treehash updates. The one-time keys of the next
-    /// [`LOOKAHEAD`] rounds are hashed at once, so that their runs are long enough for the batched hash. Returns the
-    /// one-time keys it hashed.
-    pub(crate) fn round(&mut self, nodes: &impl Nodes, threads: usize) -> usize {
+    /// `rounds` rounds, at least [`LOOKAHEAD`], are hashed at once over up to `threads` threads when none are hashed
+    /// ahead, so that their runs are long enough for the batched hash. Returns the one-time keys it hashed.
+    pub(crate) fn round(&mut self, nodes: &impl Nodes, threads: usize, rounds: usize) -> usize {
         let mut hashed = 0;
         if self.ahead.is_empty() {
             // The rounds' choices depend on indices only: a copy that hashes nothing makes the same ones.
             let mut dry = self.clone();
             let mut wanted = Vec::new();
-            for _ in 0..LOOKAHEAD {
+            for _ in 0..rounds.max(LOOKAHEAD) {
                 dry.step(None::<&KeyNodes<'_>>, &mut |index| {
                     wanted.push(index);
                     [0; N]
@@ -330,7 +334,10 @@ impl Bds {
         self.step(Some(nodes), &mut |_| {
             ahead.pop_front().expect("the leaves of the rounds ahead")
         });
-        self.ahead = ahead;
+        // The memory of a long move's one-time keys goes once they are taken.
+        if !ahead.is_empty() {
+            self.ahead = ahead;
+        }
         hashed
     }
 
@@ -458,19 +465,39 @@ impl Bds {
     }
 }
 
-/// The leaves at `indices`, in order, each run of consecutive ones hashed at once.
+/// The leaves at `indices`, in order, over up to `threads` threads: each run of consecutive ones in pieces of up to
+/// [`LEAF_GROUP`], a piece hashed at once on one thread.
 fn leaves_of(nodes: &impl Nodes, indices: &[u64], threads: usize) -> Vec<Digest> {
-    let mut out = Vec::with_capacity(indices.len());
+    let mut pieces = Vec::new();
     let mut start = 0;
     while start < indices.len() {
         let mut end = start + 1;
-        while end < indices.len() && indices[end] == indices[end - 1] + 1 {
+        while end < indices.len() && indices[end] == indices[end - 1] + 1 && end - start < LEAF_GROUP {
             end += 1;
         }
-        out.extend(nodes.leaves(indices[start], end - start, threads));
+        pieces.push((indices[start], end - start));
         start = end;
     }
-    out
+    let hash = |&(first, n): &(u64, usize)| nodes.leaves(first, n, 1);
+    if threads <= 1 || pieces.len() <= 1 {
+        return pieces.iter().flat_map(hash).collect();
+    }
+    use std::sync::{OnceLock, atomic::AtomicUsize, atomic::Ordering::Relaxed};
+    let hashed: Vec<OnceLock<Vec<Digest>>> = pieces.iter().map(|_| OnceLock::new()).collect();
+    let next = AtomicUsize::new(0);
+    crate::pool::run(threads.min(pieces.len()), &|_| {
+        loop {
+            let p = next.fetch_add(1, Relaxed);
+            let Some(piece) = pieces.get(p) else {
+                return;
+            };
+            let _ = hashed[p].set(hash(piece));
+        }
+    });
+    hashed
+        .into_iter()
+        .flat_map(|leaves| leaves.into_inner().expect("every piece hashed"))
+        .collect()
 }
 
 /// The traversal and the window of the last paths.
@@ -544,7 +571,8 @@ impl Traversal {
                 self.first += 1;
             }
             self.window.push_back(self.bds.auth.clone());
-            self.leaves_hashed += self.bds.round(nodes, threads) as u64;
+            let rounds = (leaf + 1 - self.bds.next).min(MOVE_AHEAD) as usize;
+            self.leaves_hashed += self.bds.round(nodes, threads, rounds) as u64;
         }
         self.window[(leaf - self.first) as usize].clone()
     }
@@ -934,9 +962,10 @@ impl BatchKey for LeanXmssTraversalKey {
         leaf_index: LeafIndex,
         randomizer: Randomizer,
         x: &[u8; V],
+        threads: usize,
     ) -> LeanXmssSignature {
         let chain_values = wots_open(&self.public_key.public_param, &self.key_seed, leaf_index, x);
-        self.released(message, leaf_index, randomizer, chain_values, 1)
+        self.released(message, leaf_index, randomizer, chain_values, threads)
     }
 }
 
@@ -1018,7 +1047,7 @@ mod tests {
                 path_of(tree, leaf),
                 "height {height}, k {k}, top {top_level}, from {at}, leaf {leaf}"
             );
-            hashed += bds.round(nodes, 1) as u64;
+            hashed += bds.round(nodes, 1, LOOKAHEAD) as u64;
         }
         hashed
     }
@@ -1372,7 +1401,7 @@ mod tests {
                     let started = Instant::now();
                     for _ in 0..rounds {
                         let one = Instant::now();
-                        hashed += bds.round(&nodes, 1);
+                        hashed += bds.round(&nodes, 1, LOOKAHEAD);
                         worst = worst.max(one.elapsed().as_secs_f64());
                     }
                     let elapsed = started.elapsed().as_secs_f64();
