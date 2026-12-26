@@ -330,3 +330,61 @@ fn known_answer_byte_for_byte() {
     let other = LeanXmssExpandedSecretKey::from_cache_bytes(&seed, &pk, &cache).unwrap();
     assert_eq!(other.sign_on(&message, e, 4).to_bytes(), sig_bytes);
 }
+
+/// The traversal key of each fixture key from `b` 2 to 16 gives the original signer's signatures in the fixture's order
+/// (runs, reorderings, retries, jumps both ways, random leaves): one key signing them all, one restarted from its top
+/// level and the state after the first ten, and batches of each key's signatures.
+#[test]
+fn traversal_keys_sign_as_the_original() {
+    let checked = std::sync::atomic::AtomicUsize::new(0);
+    on_every_key(|key| {
+        if !(2..=16).contains(&key.b) {
+            return;
+        }
+        let height = key.b as usize;
+        let (k, top_level) = (2 + height % 2, height.saturating_sub(6));
+        let sk = LeanXmssTraversalKey::generate(&key.seed, height, k, top_level, 2).unwrap();
+        let pk = sk.public_key();
+        assert_eq!(pk.to_bytes(), key.public_key, "b = {}", key.b);
+        let digest_at = |signature: &LeanXmssSignature| keccak256_of(&signature.to_bytes());
+        for (leaf, m, digest) in &key.signatures {
+            assert_eq!(digest_at(&sk.sign(m, *leaf)), *digest, "b = {} at {leaf}", key.b);
+        }
+
+        let fresh = LeanXmssTraversalKey::generate(&key.seed, height, k, top_level, 1).unwrap();
+        let (before, after) = key.signatures.split_at(10.min(key.signatures.len()));
+        for (leaf, m, _) in before {
+            fresh.sign(m, *leaf);
+        }
+        let at = after.first().map_or(0, |(leaf, _, _)| *leaf);
+        let state = fresh.state_to_bytes();
+        let restarted =
+            LeanXmssTraversalKey::from_top_bytes(&key.seed, &pk, &fresh.top_to_bytes(), Some(&state), k, at, 2)
+                .unwrap();
+        for (leaf, m, digest) in after {
+            assert_eq!(
+                digest_at(&restarted.sign(m, *leaf)),
+                *digest,
+                "b = {} at {leaf}, restarted",
+                key.b
+            );
+        }
+
+        let batched = LeanXmssTraversalKey::generate(&key.seed, height, k, top_level, 1).unwrap();
+        for chunk in key.signatures.chunks(7) {
+            let jobs: Vec<_> = chunk.iter().map(|(leaf, m, _)| (&batched, m, *leaf)).collect();
+            let signed: Vec<OnceLock<LeanXmssSignature>> = chunk.iter().map(|_| OnceLock::new()).collect();
+            sign_many_traversal_while(&jobs, 3, |_| true, |j, signature| signed[j].set(signature).unwrap());
+            for ((leaf, _, digest), signature) in chunk.iter().zip(signed) {
+                assert_eq!(
+                    digest_at(&signature.into_inner().unwrap()),
+                    *digest,
+                    "b = {} at {leaf}, batch",
+                    key.b
+                );
+            }
+        }
+        checked.fetch_add(key.signatures.len(), std::sync::atomic::Ordering::Relaxed);
+    });
+    assert_eq!(checked.into_inner(), 598);
+}
