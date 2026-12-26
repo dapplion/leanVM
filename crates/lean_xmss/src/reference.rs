@@ -100,7 +100,7 @@ fn reference_keys_and_signatures() {
         for &name in names {
             let (pk, message, reference) = parts(cases.iter().find(|c| c.name == name).unwrap());
             assert_eq!(pk.public_param, pp, "{name}");
-            let one_time = wots_sign(&pp, &pk.merkle_root, &seed, &sk_prf, reference.leaf_index, &message).unwrap();
+            let one_time = wots_sign(&pp, &pk.merkle_root, &seed, &sk_prf, reference.leaf_index, &message, 1).unwrap();
             assert_eq!(one_time, (reference.randomizer, reference.chain_values), "{name}");
         }
     }

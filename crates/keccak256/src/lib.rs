@@ -101,7 +101,10 @@ pub const END_BIT: u64 = (PAD_LAST as u64) << 56;
 mod lanes;
 pub mod positions;
 
-pub use lanes::{first_nonce, hash_many, hash_many_from_state, hash_many_from_state_uninit, keccak_f_many, lanes};
+pub use lanes::{
+    chain_many, first_nonce, first_trial, hash_many, hash_many_from_state, hash_many_from_state_uninit, keccak_f_many,
+    lanes,
+};
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
 mod single_avx512;
@@ -292,9 +295,13 @@ pub fn shake256_many(data: &[u8], len: usize, out: &mut [u8], out_len: usize) {
 
 /// The first `block.len() <= RATE` bytes of `state`'s rate, into `block`.
 fn squeeze(state: &[u64; STATE_LANES], block: &mut [u8]) {
-    let lanes = state.iter().flat_map(|lane| lane.to_le_bytes());
-    for (byte, from) in block.iter_mut().zip(lanes) {
-        *byte = from;
+    let (words, tail) = block.as_chunks_mut::<8>();
+    for (word, lane) in words.iter_mut().zip(state) {
+        *word = lane.to_le_bytes();
+    }
+    if !tail.is_empty() {
+        let last = state[words.len()].to_le_bytes();
+        tail.copy_from_slice(&last[..tail.len()]);
     }
 }
 
@@ -587,6 +594,40 @@ mod tests {
             let top = u64::MAX - 3 * lanes - 1..u64::MAX;
             assert_eq!(top.clone().find(|&nonce| pass(nonce, 0xffff)), None);
             assert_eq!(first_nonce(&template, at, top, 3, 0xffff), None);
+        }
+    }
+
+    /// The one-lane grind against permuting each trial: a first hit at every offset of a batch, ranges ending inside
+    /// one, and no hit.
+    #[test]
+    fn first_trial_matches_keccak_f() {
+        let template: [u64; STATE_LANES] = core::array::from_fn(|i| (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let word = |trial: u64| u64::from((trial as u32).swap_bytes());
+        let lanes = MAX_WIDTH as u64;
+        for at in [2, 9] {
+            let row = |trial: u64| {
+                let mut state = template;
+                state[at] ^= word(trial);
+                keccak_f(&mut state);
+                [state[0], state[1], state[2], state[3], state[4]]
+            };
+            let mut offsets = [false; MAX_WIDTH];
+            for start in 0..128 {
+                for end in start..start + 3 * lanes {
+                    let accept = |row: &[u64; 5]| (row[0] ^ row[4]).count_ones() < 29;
+                    let want = (start..end).find(|&trial| accept(&row(trial)));
+                    assert_eq!(
+                        first_trial(&template, at, start..end, word, accept),
+                        want,
+                        "{at} {start}..{end}"
+                    );
+                    if let Some(hit) = want {
+                        offsets[((hit - start) % lanes) as usize] = true;
+                    }
+                }
+            }
+            assert!(offsets.iter().all(|&hit| hit), "a first hit at every offset of a batch");
+            assert_eq!(first_trial(&template, at, 0..4096, word, |_| false), None);
         }
     }
 

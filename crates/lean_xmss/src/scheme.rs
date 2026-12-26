@@ -97,14 +97,16 @@ impl LeanXmssSignature {
     }
 }
 
-/// A key that signs: its seed, `SK.prf`, its public key and its tree from level 10 up. Dropping it wipes the seed and
+/// A key that signs: its seed, `SK.prf`, its public key, its tree from level 10 up, and the subtrees below that its
+/// recent paths went through (`Paths`), public nodes kept between signatures. Dropping it wipes the seed and
 /// `SK.prf` (best effort).
 #[cfg(feature = "std")]
 pub struct LeanXmssExpandedSecretKey {
     key_seed: SecretKey,
-    sk_prf: SkPrf,
+    pub(crate) sk_prf: SkPrf,
     public_key: LeanXmssPublicKey,
     tree: Tree,
+    paths: std::sync::Mutex<Paths>,
 }
 
 #[cfg(feature = "std")]
@@ -140,28 +142,14 @@ fn pruned_leaves(b: u32) -> Option<RangeInclusive<LeafIndex>> {
     (b <= LOG_LIFETIME as u32).then(|| 0..=((1u64 << b) - 1) as LeafIndex)
 }
 
-/// Signs `message` at `leaf_index`, deterministically. A leaf index is a one-time key: never sign two different
-/// messages at one leaf index of a key.
+/// Signs `message` at `leaf_index`, deterministically: [`LeanXmssExpandedSecretKey::sign`].
 ///
 /// # Panics
 ///
-/// When `leaf_index` is outside a pruned key's range. When none of the `2^32` randomizer trials gives a codeword, with
-/// probability below `exp(-2^15)`: impossible in practice.
+/// As [`LeanXmssExpandedSecretKey::sign`].
 #[cfg(feature = "std")]
 pub fn sign(sk: &LeanXmssExpandedSecretKey, message: &Message, leaf_index: LeafIndex) -> LeanXmssSignature {
-    assert!(
-        sk.leaf_indices().contains(&leaf_index),
-        "leaf index {leaf_index} is outside the pruned key's range"
-    );
-    let (pp, root, seed) = (&sk.public_key.public_param, &sk.public_key.merkle_root, &sk.key_seed);
-    let (randomizer, chain_values) =
-        wots_sign(pp, root, seed, &sk.sk_prf, leaf_index, message).expect("an admissible encoding");
-    LeanXmssSignature {
-        leaf_index,
-        randomizer,
-        chain_values,
-        path: sk.tree.path(pp, seed, leaf_index),
-    }
+    sk.sign(message, leaf_index)
 }
 
 #[cfg(feature = "std")]
@@ -184,9 +172,11 @@ impl LeanXmssExpandedSecretKey {
                 public_param,
             },
             tree,
+            paths: Default::default(),
         });
         // Only the key, if any, keeps `SK.prf`.
         wipe(&mut sk_prf);
+        crate::pool::scrub();
         key
     }
 
@@ -194,6 +184,22 @@ impl LeanXmssExpandedSecretKey {
     /// ([`key_gen`]). Never use one seed with two values of `b`. `None` if `b > 32`.
     pub fn pruned(key_seed: &SecretKey, b: u32) -> Option<Self> {
         Self::new(key_seed, b, None)
+    }
+
+    /// The subtree the key signs in, to keep across a restart beside [`Self::cache_to_bytes`] and give to
+    /// [`Self::load_frontier`]: about 10 KB of public nodes, the same for its 1024 leaves. `None` until the key has
+    /// signed or prepared a leaf there.
+    pub fn frontier_to_bytes(&self) -> Option<Vec<u8>> {
+        self.paths().frontier_bytes()
+    }
+
+    /// Takes the subtree of [`Self::frontier_to_bytes`], so that the key signs in it without hashing its one-time keys:
+    /// a restart that loads it needs no [`Self::prepare`] there. Only before the key signs, and only nodes that hash to
+    /// its level 10. Whether it is taken. A subtree that does not hold the first leaf the key then signs or prepares is
+    /// dropped, at the cost of building that leaf's subtree once. The same signatures.
+    pub fn load_frontier(&self, bytes: &[u8]) -> bool {
+        let (pp, seed) = (&self.public_key.public_param, &self.key_seed);
+        self.paths().load_frontier(&self.tree, pp, seed, bytes)
     }
 
     /// The key's leaf indices and one level of its tree, which hold no secret.
@@ -225,10 +231,177 @@ impl LeanXmssExpandedSecretKey {
         self.public_key
     }
 
+    /// Signs `message` at `leaf_index`, deterministically. A leaf index is a one-time key: never sign two different
+    /// messages at one leaf index of a key.
+    ///
+    /// Signing at leaf indices in increasing order, as a validator client does, reuses the subtree of the last one
+    /// and hashes the next ahead: a few out of order, or one far off, cost a subtree's hashes at most, as every
+    /// signature did before. The signature does not depend on the order.
+    ///
+    /// # Panics
+    ///
+    /// When `leaf_index` is outside a pruned key's range. When none of the `2^32` randomizer trials gives a
+    /// codeword, with probability below `exp(-2^15)`: impossible in practice.
+    pub fn sign(&self, message: &Message, leaf_index: LeafIndex) -> LeanXmssSignature {
+        self.sign_on(message, leaf_index, 1)
+    }
+
+    /// [`Self::sign`] over up to `threads` threads: the randomizer's grind, and a subtree's hashes when the signature
+    /// needs them. The same signature: the grind takes the least admissible trial whatever the threads find first.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::sign`].
+    pub fn sign_on(&self, message: &Message, leaf_index: LeafIndex, threads: usize) -> LeanXmssSignature {
+        assert!(
+            self.leaf_indices().contains(&leaf_index),
+            "leaf index {leaf_index} is outside the pruned key's range"
+        );
+        let (pp, root, seed) = (
+            &self.public_key.public_param,
+            &self.public_key.merkle_root,
+            &self.key_seed,
+        );
+        let (randomizer, chain_values) =
+            wots_sign(pp, root, seed, &self.sk_prf, leaf_index, message, threads).expect("an admissible encoding");
+        let signature = LeanXmssSignature {
+            leaf_index,
+            randomizer,
+            chain_values,
+            path: self.paths().path(&self.tree, pp, seed, leaf_index, threads),
+        };
+        crate::pool::scrub();
+        signature
+    }
+
+    /// The grind of a signature of `message` at `leaf_index`, and the first randomizer it counts from.
+    fn grind(&self, message: &Message, leaf_index: LeafIndex) -> (Grind, Randomizer) {
+        assert!(
+            self.leaf_indices().contains(&leaf_index),
+            "leaf index {leaf_index} is outside the pruned key's range"
+        );
+        let (pp, root) = (&self.public_key.public_param, &self.public_key.merkle_root);
+        let (input, base) = wots_grind_input(pp, root, &self.sk_prf, leaf_index, message);
+        (Grind::new(input, base), base)
+    }
+
+    /// The signature at `leaf_index` whose randomizer's digest has the digits `x`: their chain values and the path.
+    fn signature_of(&self, leaf_index: LeafIndex, randomizer: Randomizer, x: &[u8; V]) -> LeanXmssSignature {
+        let (pp, seed) = (&self.public_key.public_param, &self.key_seed);
+        LeanXmssSignature {
+            leaf_index,
+            randomizer,
+            chain_values: wots_open(pp, seed, leaf_index, x),
+            path: self.paths().path(&self.tree, pp, seed, leaf_index, 1),
+        }
+    }
+
+    /// Hashes ahead what a signature at `leaf_index` needs, so that a signer can start at its next leaf (after a
+    /// restart or a jump) without the first signature paying for it. Signatures do not depend on it.
+    pub fn prepare(&self, leaf_index: LeafIndex) {
+        if self.leaf_indices().contains(&leaf_index) {
+            let (pp, seed) = (&self.public_key.public_param, &self.key_seed);
+            self.paths().prepare(&self.tree, pp, seed, leaf_index, 1);
+            crate::pool::scrub();
+        }
+    }
+
+    /// The cached subtrees. They hold only public nodes, each written whole, so a panic of another signer while it
+    /// held them leaves nothing half done.
+    pub(crate) fn paths(&self) -> std::sync::MutexGuard<'_, Paths> {
+        self.paths.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// The leaf indices the key signs at: `0..=2^b - 1`.
     pub fn leaf_indices(&self) -> RangeInclusive<LeafIndex> {
         pruned_leaves(self.tree.b).expect("a key's b is at most 32")
     }
+}
+
+/// Signs each job, a key, a message and a leaf index, over up to `threads` threads: the signatures
+/// [`LeanXmssExpandedSecretKey::sign`] makes, in order. A thread signs the next job no thread has taken; once every job
+/// is taken, a thread that is free joins a grind still running, so that the last signature is done as early as the work
+/// allows, whether the jobs are fewer or more than the threads.
+///
+/// # Panics
+///
+/// As [`LeanXmssExpandedSecretKey::sign`].
+#[cfg(feature = "std")]
+pub fn sign_many(jobs: &[(&LeanXmssExpandedSecretKey, &Message, LeafIndex)], threads: usize) -> Vec<LeanXmssSignature> {
+    let signatures: Vec<std::sync::OnceLock<LeanXmssSignature>> = jobs.iter().map(|_| Default::default()).collect();
+    sign_many_each(jobs, threads, |k, signature| {
+        let _ = signatures[k].set(signature);
+    });
+    signatures
+        .into_iter()
+        .map(|signature| signature.into_inner().expect("every job signed"))
+        .collect()
+}
+
+/// [`sign_many`], handing job `k`'s signature to `each(k, signature)` as soon as it is made, on the thread that made
+/// it.
+///
+/// # Panics
+///
+/// As [`LeanXmssExpandedSecretKey::sign`].
+#[cfg(feature = "std")]
+pub fn sign_many_each(
+    jobs: &[(&LeanXmssExpandedSecretKey, &Message, LeafIndex)],
+    threads: usize,
+    each: impl Fn(usize, LeanXmssSignature) + Sync,
+) {
+    sign_many_while(jobs, threads, |_| true, each);
+}
+
+/// [`sign_many_each`] of the jobs still wanted: a thread that takes job `k` signs it only if `wanted(k)` holds then,
+/// and otherwise leaves it unsigned, without a call to `each`. A job already being signed is finished. So a caller
+/// with a deadline signs what fits before it, in the jobs' order, and spends no work on the rest.
+///
+/// # Panics
+///
+/// As [`LeanXmssExpandedSecretKey::sign`].
+#[cfg(feature = "std")]
+pub fn sign_many_while(
+    jobs: &[(&LeanXmssExpandedSecretKey, &Message, LeafIndex)],
+    threads: usize,
+    wanted: impl Fn(usize) -> bool + Sync,
+    each: impl Fn(usize, LeanXmssSignature) + Sync,
+) {
+    use std::sync::{
+        OnceLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+    };
+    // A job's grind is set up by the thread that takes it, if it is still wanted.
+    let grinds: Vec<OnceLock<(Grind, Randomizer)>> = jobs.iter().map(|_| OnceLock::new()).collect();
+    let dropped: Vec<AtomicBool> = jobs.iter().map(|_| AtomicBool::new(false)).collect();
+    let next = AtomicUsize::new(0);
+    let work = |id: usize| {
+        loop {
+            let k = next.fetch_add(1, Relaxed);
+            if let Some(&(sk, message, leaf)) = jobs.get(k) {
+                if !wanted(k) {
+                    dropped[k].store(true, Relaxed);
+                    continue;
+                }
+                let (grind, base) = grinds[k].get_or_init(|| sk.grind(message, leaf));
+                grind.work();
+                let (c, x) = grind.finish().expect("an admissible encoding");
+                each(k, sk.signature_of(leaf, randomizer_plus(base, c), &x));
+                continue;
+            }
+            // Every job is taken: join a grind still running.
+            let running = (0..jobs.len()).map(|k| (k + id) % jobs.len()).find_map(|k| {
+                let (grind, _) = grinds[k].get()?;
+                (!dropped[k].load(Relaxed) && !grind.is_done()).then_some(grind)
+            });
+            match running {
+                Some(grind) => grind.work(),
+                None => return,
+            }
+        }
+    };
+    crate::pool::run(threads, &work);
+    crate::pool::scrub();
 }
 
 /// Whether `signature` signs `message` under `pk`, at the signature's leaf index.
@@ -308,7 +481,7 @@ mod tests {
             leaf_index: 6,
             randomizer: signed.randomizer,
             chain_values: wots_open(pp, &seed, 6, &x),
-            path: sk.tree.path(pp, &seed, 6),
+            path: sk.tree.path(pp, &seed, 6, 1),
         };
         let leaf = wots_pk(pp, 6, &chain_ends(pp, 6, &x, &moved.chain_values));
         assert_eq!(tree_fold(pp, 6, leaf, &moved.path), *root);
@@ -328,7 +501,7 @@ mod tests {
         assert!(verify(&pk, &message, &signature));
         let (pp, sk_prf) = key_values(&seed, &(0..=LeafIndex::MAX));
         assert_eq!(pk.public_param, pp);
-        let one_time = wots_sign(&pp, &pk.merkle_root, &seed, &sk_prf, signature.leaf_index, &message).unwrap();
+        let one_time = wots_sign(&pp, &pk.merkle_root, &seed, &sk_prf, signature.leaf_index, &message, 1).unwrap();
         assert_eq!(one_time, (signature.randomizer, signature.chain_values));
     }
 
@@ -405,7 +578,7 @@ mod tests {
         let (pp, sk_prf) = key_values(&seed, &(0..=LeafIndex::MAX));
         let mut level = made_up_level();
         let b = LOG_LIFETIME as u32;
-        level[above(e, CACHED_LEVEL) as usize] = subtree(&pp, &seed, b, e)[CACHED_LEVEL][0];
+        level[above(e, CACHED_LEVEL) as usize] = subtree(&pp, &seed, b, e, 1)[CACHED_LEVEL][0];
         let tree = Tree::load(&pp, &seed, b, level.as_flattened()).unwrap();
         let pk = LeanXmssPublicKey {
             merkle_root: tree.root(),
@@ -416,6 +589,7 @@ mod tests {
             sk_prf,
             public_key: pk,
             tree,
+            paths: Default::default(),
         };
         let signature = sign(&sk, &message, e);
         assert!(verify(&pk, &message, &signature));

@@ -26,8 +26,9 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace.lints.rust]
-# `scripts/tier-rustc` sets it on the CPU tiers' copies.
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(leanvm_tier)"] }
+# `scripts/tier-rustc` sets `leanvm_tier` on the CPU tiers' copies. `keccak256_baseline` makes keccak256 pick its
+# backend from the build's target features only, to test the baseline backend on any CPU.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(leanvm_tier)", "cfg(keccak256_baseline)"] }
 
 # Numeric kernels legitimately index by loop variable and take many arguments.
 [workspace.lints.clippy]

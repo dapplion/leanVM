@@ -311,7 +311,8 @@ impl Lane for u64 {
     }
 }
 
-/// Whether the CPU runs target feature `$f`: the OS's answer with `std`, else whether the build enables it.
+/// Whether the CPU runs target feature `$f`: the OS's answer with `std`, else whether the build enables it. A build
+/// with `--cfg keccak256_baseline` asks only the build, so that tests can run the baseline backend on any CPU.
 #[cfg(any(
     all(target_arch = "x86_64", target_feature = "sse2"),
     all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
@@ -319,8 +320,12 @@ impl Lane for u64 {
 macro_rules! cpu_has {
     ($f:tt) => {
         cfg_select! {
-            all(feature = "std", target_arch = "x86_64") => std::arch::is_x86_feature_detected!($f),
-            all(feature = "std", target_arch = "aarch64") => std::arch::is_aarch64_feature_detected!($f),
+            all(feature = "std", not(keccak256_baseline), target_arch = "x86_64") => {
+                std::arch::is_x86_feature_detected!($f)
+            }
+            all(feature = "std", not(keccak256_baseline), target_arch = "aarch64") => {
+                std::arch::is_aarch64_feature_detected!($f)
+            }
             _ => cfg!(target_feature = $f),
         }
     };
@@ -397,6 +402,211 @@ fn keccak_f_many_with<S: Lane>(states: &mut [[u64; STATE_LANES]]) {
         }
     }
     groups.into_remainder().iter_mut().for_each(keccak_f);
+}
+
+/// The first of `trials` whose word `word(trial)`, XORed into lane `at` of `template`, gives a permuted state whose
+/// first row `accept` takes: a grind whose trials differ in one lane, the predicate on the digest's first 40 bytes.
+/// `word` and `accept` run once per trial, inlined into the backend's code.
+pub fn first_trial<F, A>(
+    template: &[u64; STATE_LANES],
+    at: usize,
+    trials: Range<u64>,
+    word: F,
+    accept: A,
+) -> Option<u64>
+where
+    F: Fn(u64) -> u64,
+    A: Fn(&[u64; 5]) -> bool,
+{
+    assert!(at < RATE_LANES, "the trial's lane is in the rate");
+    cfg_select! {
+        all(target_arch = "x86_64", target_feature = "sse2") => {
+            if cpu_has!("avx512f") && cpu_has!("popcnt") {
+                #[target_feature(enable = "avx512f,popcnt")]
+                fn with<F: Fn(u64) -> u64, A: Fn(&[u64; 5]) -> bool>(
+                    template: &[u64; STATE_LANES], at: usize, trials: Range<u64>, word: F, accept: A,
+                ) -> Option<u64> {
+                    first_trial_with::<x86::Avx512, F, A>(template, at, trials, word, accept)
+                }
+                // SAFETY: the CPU runs the features `with` is compiled with.
+                return unsafe { with(template, at, trials, word, accept) };
+            }
+            if cpu_has!("avx2") && cpu_has!("popcnt") {
+                #[target_feature(enable = "avx2,popcnt")]
+                fn with<F: Fn(u64) -> u64, A: Fn(&[u64; 5]) -> bool>(
+                    template: &[u64; STATE_LANES], at: usize, trials: Range<u64>, word: F, accept: A,
+                ) -> Option<u64> {
+                    first_trial_with::<x86::Avx2, F, A>(template, at, trials, word, accept)
+                }
+                // SAFETY: the CPU runs the features `with` is compiled with.
+                return unsafe { with(template, at, trials, word, accept) };
+            }
+            first_trial_with::<u64, F, A>(template, at, trials, word, accept)
+        }
+        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon") => {
+            if cpu_has!("sha3") {
+                #[target_feature(enable = "sha3")]
+                fn with<F: Fn(u64) -> u64, A: Fn(&[u64; 5]) -> bool>(
+                    template: &[u64; STATE_LANES], at: usize, trials: Range<u64>, word: F, accept: A,
+                ) -> Option<u64> {
+                    first_trial_with::<arm::Neon<true>, F, A>(template, at, trials, word, accept)
+                }
+                // SAFETY: the CPU runs the feature `with` is compiled with.
+                return unsafe { with(template, at, trials, word, accept) };
+            }
+            first_trial_with::<arm::Neon<false>, F, A>(template, at, trials, word, accept)
+        }
+        _ => first_trial_with::<u64, F, A>(template, at, trials, word, accept),
+    }
+}
+
+/// [`first_trial`] on backend `S`, [`Lane::WIDTH`] trials at a time.
+#[inline(always)]
+fn first_trial_with<S: Lane, F, A>(
+    template: &[u64; STATE_LANES],
+    at: usize,
+    trials: Range<u64>,
+    word: F,
+    accept: A,
+) -> Option<u64>
+where
+    F: Fn(u64) -> u64,
+    A: Fn(&[u64; 5]) -> bool,
+{
+    let template = splat_all::<S>(template);
+    let mut first = trials.start;
+    while first < trials.end {
+        let n = (trials.end - first).min(S::WIDTH as u64) as usize;
+        let mut st = template;
+        st[at] = st[at].xor(gather(|l| word(first + (l.min(n - 1)) as u64)));
+        permute_first_row(&mut st);
+        let row: [[u64; MAX_WIDTH]; 5] = core::array::from_fn(|i| scatter(st[i]));
+        if let Some(l) = (0..n).find(|&l| accept(&core::array::from_fn(|i| row[i][l]))) {
+            return Some(first + l as u64);
+        }
+        first += n as u64;
+    }
+    None
+}
+
+/// Hash chains over one-block inputs, in registers: each `values[k]`, the first lanes of a digest (or a chain's start
+/// in that form), is replaced by the first lanes of the digest after `steps` more steps, step `j`'s input block being
+/// lanes `0..L` from `block(k, j, value)` and the rest from `template`, padding included. `block` runs once per
+/// step, inlined into the backend's code.
+pub fn chain_many<B, const L: usize>(
+    template: &[u64; STATE_LANES],
+    values: &mut [[u64; 3]],
+    steps: Range<usize>,
+    block: B,
+) where
+    B: Fn(usize, usize, &[u64; 3]) -> [u64; L],
+{
+    assert!(L <= RATE_LANES, "the block is in the rate");
+    cfg_select! {
+        all(target_arch = "x86_64", target_feature = "sse2") => {
+            if cpu_has!("avx512f") {
+                #[target_feature(enable = "avx512f")]
+                fn with<B: Fn(usize, usize, &[u64; 3]) -> [u64; L], const L: usize>(
+                    template: &[u64; STATE_LANES], values: &mut [[u64; 3]], steps: Range<usize>, block: B,
+                ) {
+                    chain_many_with::<x86::Avx512, B, L>(template, values, steps, block)
+                }
+                // SAFETY: the CPU runs the feature `with` is compiled with.
+                return unsafe { with(template, values, steps, block) };
+            }
+            if cpu_has!("avx2") {
+                #[target_feature(enable = "avx2")]
+                fn with<B: Fn(usize, usize, &[u64; 3]) -> [u64; L], const L: usize>(
+                    template: &[u64; STATE_LANES], values: &mut [[u64; 3]], steps: Range<usize>, block: B,
+                ) {
+                    chain_many_with::<x86::Avx2, B, L>(template, values, steps, block)
+                }
+                // SAFETY: the CPU runs the feature `with` is compiled with.
+                return unsafe { with(template, values, steps, block) };
+            }
+            chain_many_with::<u64, B, L>(template, values, steps, block)
+        }
+        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon") => {
+            if cpu_has!("sha3") {
+                #[target_feature(enable = "sha3")]
+                fn with<B: Fn(usize, usize, &[u64; 3]) -> [u64; L], const L: usize>(
+                    template: &[u64; STATE_LANES], values: &mut [[u64; 3]], steps: Range<usize>, block: B,
+                ) {
+                    chain_many_with::<arm::Neon<true>, B, L>(template, values, steps, block)
+                }
+                // SAFETY: the CPU runs the feature `with` is compiled with.
+                return unsafe { with(template, values, steps, block) };
+            }
+            chain_many_with::<arm::Neon<false>, B, L>(template, values, steps, block)
+        }
+        _ => chain_many_with::<u64, B, L>(template, values, steps, block),
+    }
+}
+
+/// [`chain_many`] on backend `S`, [`Lane::WIDTH`] chains at a time and the remainder one at a time. The chain values,
+/// states and blocks it buffers are wiped after use: chains can start at secrets. Copies the compiler keeps in
+/// registers or spill slots are not.
+#[inline(always)]
+fn chain_many_with<S: Lane, B, const L: usize>(
+    template: &[u64; STATE_LANES],
+    values: &mut [[u64; 3]],
+    steps: Range<usize>,
+    block: B,
+) where
+    B: Fn(usize, usize, &[u64; 3]) -> [u64; L],
+{
+    let splat = splat_all::<S>(template);
+    let done = values.len() / S::WIDTH * S::WIDTH;
+    let mut groups = values.chunks_exact_mut(S::WIDTH);
+    let mut words = [[0; MAX_WIDTH]; L];
+    let mut lanes = [0; L];
+    let mut st = splat;
+    for (g, group) in (&mut groups).enumerate() {
+        let mut row: [[u64; MAX_WIDTH]; 3] =
+            core::array::from_fn(|i| core::array::from_fn(|l| group.get(l).map_or(0, |v| v[i])));
+        for j in steps.clone() {
+            for l in 0..S::WIDTH {
+                lanes = block(g * S::WIDTH + l, j, &[row[0][l], row[1][l], row[2][l]]);
+                for (words, lane) in words.iter_mut().zip(&lanes) {
+                    words[l] = *lane;
+                }
+            }
+            st = splat;
+            for (lane, words) in st.iter_mut().zip(&words) {
+                *lane = S::load(&words[..S::WIDTH]);
+            }
+            permute_first_row(&mut st);
+            for (row, &lane) in row.iter_mut().zip(&st) {
+                *row = scatter(lane);
+            }
+        }
+        for (l, value) in group.iter_mut().enumerate() {
+            *value = [row[0][l], row[1][l], row[2][l]];
+        }
+        crate::wipe(row.as_flattened_mut());
+    }
+    crate::wipe(words.as_flattened_mut());
+    wipe_lanes(&mut st);
+    let mut state = *template;
+    for (k, value) in groups.into_remainder().iter_mut().enumerate() {
+        for j in steps.clone() {
+            lanes = block(done + k, j, value);
+            state = *template;
+            state[..L].copy_from_slice(&lanes);
+            keccak_f(&mut state);
+            *value = [state[0], state[1], state[2]];
+        }
+    }
+    crate::wipe(&mut lanes);
+    crate::wipe(&mut state);
+}
+
+/// Zeroes the states of `lanes`, as [`crate::wipe`] does words.
+#[inline(always)]
+fn wipe_lanes<S: Lane>(lanes: &mut [S]) {
+    lanes.fill(S::splat(0));
+    core::hint::black_box(&mut *lanes);
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
 /// The first of `nonces` that, XORed into lane `at` of `template`, leaves lane `out` of the permuted state zero under
@@ -813,6 +1023,40 @@ mod tests {
                     "{name} first_nonce {start}..{end}"
                 );
             }
+        }
+
+        let word = |trial: u64| trial.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(17);
+        for at in [0, 2, 16] {
+            for start in 0..2 * w {
+                for end in start..start + 3 * w {
+                    let accept = |row: &[u64; 5]| row[(start % 5) as usize] & 0xf == 0;
+                    assert_eq!(
+                        first_trial_with::<S, _, _>(&template, at, start..end, word, accept),
+                        first_trial_with::<u64, _, _>(&template, at, start..end, word, accept),
+                        "{name} first_trial {at} {start}..{end}"
+                    );
+                }
+            }
+        }
+
+        for count in [0, 1, w as usize, 2 * w as usize + 3] {
+            let starts: Vec<[u64; 3]> = (0..count as u64).map(|k| [k, !k, k << 40]).collect();
+            let block =
+                |k: usize, j: usize, v: &[u64; 3]| [v[0] ^ k as u64, v[1], v[2].rotate_left(j as u32), 7, j as u64];
+            let (mut got, mut want) = (starts.clone(), starts.clone());
+            chain_many_with::<S, _, 5>(&template, &mut got, 1..4, block);
+            chain_many_with::<u64, _, 5>(&template, &mut want, 1..4, block);
+            assert_eq!(got, want, "{name} chain_many {count}");
+            let mut one = starts.first().copied();
+            for j in 1..4 {
+                if let Some(v) = &mut one {
+                    let mut state = template;
+                    state[..5].copy_from_slice(&block(0, j, v));
+                    keccak_f(&mut state);
+                    *v = [state[0], state[1], state[2]];
+                }
+            }
+            assert_eq!(one, want.first().copied(), "{name} chain_many by keccak_f");
         }
 
         for len in [0usize, 8, 64, 135, 136, 137, 408] {

@@ -22,3 +22,11 @@ sha3.workspace = true
 name = "lean_xmss"
 path = "tests/lean_xmss/main.rs"
 required-features = ["std"]
+
+[[bench]]
+name = "sign"
+harness = false
+
+[[bench]]
+name = "batch"
+harness = false

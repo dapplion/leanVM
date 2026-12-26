@@ -188,8 +188,8 @@ fn on_every_key(check: impl Fn(&FixtureKey) + Sync) -> usize {
     keys.iter().map(|key| key.signatures.len()).sum()
 }
 
-/// The signer gives the original signer's signatures, byte for byte, in the fixture's order, and they verify: from
-/// the key, and from a key loaded from its cache.
+/// The signer gives the original signer's signatures, byte for byte, in the fixture's order, and they verify: on one
+/// thread, and on four from a key loaded from the first's cache and prepared at its first leaf.
 #[test]
 fn signatures_equal_the_original_signers() {
     let count = on_every_key(|key| {
@@ -197,20 +197,105 @@ fn signatures_equal_the_original_signers() {
         let pk = sk.public_key();
         assert_eq!(pk.to_bytes(), key.public_key, "b = {}", key.b);
         let loaded = LeanXmssExpandedSecretKey::from_cache_bytes(&key.seed, &pk, &sk.cache_to_bytes()).unwrap();
+        loaded.prepare(key.signatures[0].0);
         for (leaf, m, digest) in &key.signatures {
             let signature = sign(&sk, m, *leaf);
             let at = format!("b = {} at {leaf}", key.b);
             assert_eq!(keccak256_of(&signature.to_bytes()), *digest, "{at}");
             assert_eq!(verify(&pk, m, &signature), key.b < 32, "{at}");
-            assert_eq!(sign(&loaded, m, *leaf), signature, "{at}, loaded");
+            assert_eq!(loaded.sign_on(m, *leaf, 4), signature, "{at}, four threads");
         }
     });
     assert_eq!(count, 703);
 }
 
+/// A key that loads the frontier's subtree another key of its seed kept signs on from there as that key does, and
+/// as the original did. The subtree of another key, or an altered one, is refused, as is one after the key signed.
+#[test]
+fn a_kept_frontier_signs_as_the_original() {
+    on_every_key(|key| {
+        // The made-up level 10 of the full key is not above its subtrees.
+        if key.signatures.len() < 30 || key.b == 32 {
+            return;
+        }
+        let sk = key_of(&key.seed, key.b);
+        let pk = sk.public_key();
+        let cache = sk.cache_to_bytes();
+        // Restart after the first ten signatures.
+        let (before, after) = key.signatures.split_at(10);
+        for (leaf, m, _) in before {
+            sk.sign(m, *leaf);
+        }
+        let frontier = sk.frontier_to_bytes().unwrap();
+        let restarted = LeanXmssExpandedSecretKey::from_cache_bytes(&key.seed, &pk, &cache).unwrap();
+        let mut altered = frontier.clone();
+        *altered.last_mut().unwrap() ^= 1;
+        assert!(!restarted.load_frontier(&altered), "b = {}", key.b);
+        assert!(!restarted.load_frontier(&frontier[..frontier.len() - 20]));
+        assert!(!restarted.load_frontier(&[&[0xff; 4], &frontier[4..]].concat()));
+        assert!(restarted.load_frontier(&frontier));
+        for (leaf, m, digest) in after {
+            let at = format!("b = {} at {leaf}", key.b);
+            assert_eq!(keccak256_of(&restarted.sign(m, *leaf).to_bytes()), *digest, "{at}");
+        }
+        assert!(!restarted.load_frontier(&frontier), "after signing");
+    });
+}
+
+/// [`sign_many`] gives the original signer's signatures: every signature of the fixture in one batch over five
+/// threads, and batches fewer than their threads, whose free threads join the grinds.
+#[test]
+fn batches_equal_the_original_signers() {
+    let keys = fixture();
+    let sks: Vec<_> = keys.iter().map(|key| key_of(&key.seed, key.b)).collect();
+    let all: Vec<_> = keys
+        .iter()
+        .zip(&sks)
+        .flat_map(|(key, sk)| {
+            key.signatures
+                .iter()
+                .map(move |(leaf, m, digest)| (sk, m, *leaf, digest))
+        })
+        .collect();
+    let check = |batch: &[(&LeanXmssExpandedSecretKey, &Message, LeafIndex, &[u8; 32])], threads: usize| {
+        let jobs: Vec<_> = batch.iter().map(|&(sk, m, leaf, _)| (sk, m, leaf)).collect();
+        let signatures = sign_many(&jobs, threads);
+        assert_eq!(signatures.len(), batch.len());
+        for (signature, (_, _, leaf, digest)) in signatures.iter().zip(batch) {
+            assert_eq!(
+                keccak256_of(&signature.to_bytes()),
+                **digest,
+                "leaf {leaf}, {threads} threads"
+            );
+        }
+    };
+    check(&all, 5);
+    for (from, len, threads) in [(0, 1, 6), (30, 3, 8), (100, 7, 3), (200, 0, 4)] {
+        check(&all[from..from + len], threads);
+    }
+
+    // A batch of which only some jobs are still wanted signs those, as the original did, and only those.
+    let batch = &all[300..340];
+    let jobs: Vec<_> = batch.iter().map(|&(sk, m, leaf, _)| (sk, m, leaf)).collect();
+    let signed = std::sync::Mutex::new(Vec::new());
+    sign_many_while(
+        &jobs,
+        6,
+        |k| k % 3 != 1,
+        |k, signature| signed.lock().unwrap().push((k, signature)),
+    );
+    let mut signed = signed.into_inner().unwrap();
+    signed.sort_by_key(|(k, _)| *k);
+    let wanted: Vec<usize> = (0..batch.len()).filter(|k| k % 3 != 1).collect();
+    assert_eq!(signed.iter().map(|(k, _)| *k).collect::<Vec<_>>(), wanted);
+    for (k, signature) in &signed {
+        assert_eq!(keccak256_of(&signature.to_bytes()), *batch[*k].3, "job {k}");
+    }
+}
+
 /// The upstream known answer (`known_answer.hex`): the specification's key over every leaf index, its tree at level
 /// 10 made up (node `j` holding `j`) but for the node above the known leaf index, loaded from that cache, signs the
-/// known message at the known leaf index to the fixture's bytes, all of them.
+/// known message at the known leaf index to the fixture's bytes, all of them, on one thread and on four.
 #[test]
 fn known_answer_byte_for_byte() {
     use lean_xmss::internals::*;
@@ -242,4 +327,6 @@ fn known_answer_byte_for_byte() {
     }
     let sk = LeanXmssExpandedSecretKey::from_cache_bytes(&seed, &pk, &cache).unwrap();
     assert_eq!(sign(&sk, &message, e).to_bytes(), sig_bytes);
+    let other = LeanXmssExpandedSecretKey::from_cache_bytes(&seed, &pk, &cache).unwrap();
+    assert_eq!(other.sign_on(&message, e, 4).to_bytes(), sig_bytes);
 }

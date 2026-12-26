@@ -20,6 +20,8 @@
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 
 mod hash;
+#[cfg(feature = "std")]
+mod pool;
 #[cfg(test)]
 mod reference;
 mod scheme;
@@ -32,7 +34,7 @@ use tree::*;
 use wots::*;
 
 #[cfg(feature = "std")]
-pub use scheme::{LeanXmssExpandedSecretKey, key_gen, sign};
+pub use scheme::{LeanXmssExpandedSecretKey, key_gen, sign, sign_many, sign_many_each, sign_many_while};
 pub use scheme::{LeanXmssPublicKey, LeanXmssSignature, verify};
 
 /// The byte count of a [`SecretKey`].

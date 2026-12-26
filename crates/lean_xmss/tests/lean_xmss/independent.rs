@@ -173,6 +173,11 @@ fn random_keys_sign_as_the_independent_signer() {
             let want = reference.sign(&message, leaf);
             let got = sign(&sk, &message, leaf);
             assert_eq!(got.to_bytes()[..], want[..], "{leaves:?} at {leaf}");
+            assert_eq!(
+                sk.sign_on(&message, leaf, 3),
+                got,
+                "{leaves:?} at {leaf}, three threads"
+            );
             assert!(verify(&pk, &message, &got));
             count += 1;
         }
